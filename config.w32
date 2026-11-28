@@ -24,6 +24,7 @@ ARG_WITH("swoole-nghttp2-dir", "dir of nghttp2", "no");
 ARG_WITH("swoole-cares-dir", "dir of cares", PHP_PHP_BUILD);
 ARG_WITH("swoole-pgsql-dir", "dir of pgsql", PHP_PHP_BUILD);
 ARG_WITH("swoole-sqlite-dir", "dir of sqlite3", PHP_PHP_BUILD);
+ARG_WITH("swoole-ssh2-dir", "dir of ssh2", PHP_PHP_BUILD);
 
 
 if (PHP_SWOOLE != "no") {
