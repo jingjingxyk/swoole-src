@@ -20,10 +20,10 @@ ARG_ENABLE("swoole-coro-time", "calculate coroutine execution time", "no");
 ARG_ENABLE("swoole-sqlite", "enable sqlite support", "no");
 ARG_ENABLE("swoole-odbc", "enable odbc support", "no");
 ARG_WITH("swoole-oracle", "enable oracle support", "no");
-ARG_WITH("nghttp2-dir", "dir of nghttp2", "no");
-ARG_WITH("cares-dir", "dir of cares", PHP_PHP_BUILD);
-ARG_WITH("pgsql-dir", "dir of pgsql", PHP_PHP_BUILD);
-ARG_WITH("sqlite-dir", "dir of sqlite3", PHP_PHP_BUILD);
+ARG_WITH("swoole-nghttp2-dir", "dir of nghttp2", "no");
+ARG_WITH("swoole-cares-dir", "dir of cares", PHP_PHP_BUILD);
+ARG_WITH("swoole-pgsql-dir", "dir of pgsql", PHP_PHP_BUILD);
+ARG_WITH("swoole-sqlite-dir", "dir of sqlite3", PHP_PHP_BUILD);
 
 
 
@@ -227,7 +227,7 @@ if (PHP_SWOOLE != "no") {
 	CHECK_LIB("libcrypto.lib;libeay32.lib", "swoole", null);
 	CHECK_LIB("zlib_a.lib;zlib.lib", "swoole", null);
 
-    if (PHP_NGHTTP2_DIR != "no") {
+    if (PHP_SWOOLE_NGHTTP2_DIR != "no") {
         CHECK_HEADER_ADD_INCLUDE("nghttp2/nghttp2.h", "CFLAGS_SWOOLE", PHP_NGHTTP2_DIR + "\\include")
         CHECK_LIB("nghttp2.lib", "swoole", PHP_NGHTTP2_DIR + "\\lib")
     } else {
@@ -237,8 +237,8 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for c-ares
 	if (PHP_CARES == "yes") {
-		if (CHECK_LIB("cares.lib", "swoole", PHP_CARES_DIR + "\\lib") &&
-			CHECK_HEADER_ADD_INCLUDE("ares.h", "CFLAGS_SWOOLE", PHP_CARES_DIR + "\\include")) {
+		if (CHECK_LIB("cares.lib", "swoole", PHP_SWOOLE_CARES_DIR + "\\lib") &&
+			CHECK_HEADER_ADD_INCLUDE("ares.h", "CFLAGS_SWOOLE", PHP_SWOOLE_CARES_DIR + "\\include")) {
 			AC_DEFINE("SW_USE_CARES", 1, "Enable c-ares support");
 			AC_DEFINE("HAVE_CARES", 1, "Have c-ares");
 		}
@@ -251,8 +251,8 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for PostgreSQL
 	if (PHP_SWOOLE_PGSQL == "yes") {
-		if (CHECK_LIB("libpq.lib", "swoole", PHP_PGSQL_DIR + "\\lib") &&
-			CHECK_HEADER_ADD_INCLUDE("libpq-fe.h", "CFLAGS_SWOOLE", PHP_PGSQL_DIR + "\\lib")) {
+		if (CHECK_LIB("libpq.lib", "swoole", PHP_SWOOLE_PGSQL_DIR + "\\lib") &&
+			CHECK_HEADER_ADD_INCLUDE("libpq-fe.h", "CFLAGS_SWOOLE", PHP_SWOOLE_PGSQL_DIR + "\\lib")) {
 			AC_DEFINE("SW_USE_PGSQL", 1, "Enable PostgreSQL support");
 		}
 	}
@@ -266,12 +266,12 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for SSH2
 	if (PHP_SWOOLE_SSH2 != "no") {
-		if (CHECK_LIB("ssh2.lib", "swoole", PHP_SSH2_DIR + "\\lib") &&
-			CHECK_HEADER_ADD_INCLUDE("libssh2.h", "CFLAGS_SWOOLE", PHP_SSH2_DIR + "\\include")) {
+		if (CHECK_LIB("ssh2.lib", "swoole", PHP_SWOOLE_SSH2 + "\\lib") &&
+			CHECK_HEADER_ADD_INCLUDE("libssh2.h", "CFLAGS_SWOOLE", PHP_SWOOLE_SSH2 + "\\include")) {
 			AC_DEFINE("SW_HAVE_SSH2LIB", 1, "Have libssh2");
 			AC_DEFINE("PHP_SSH2_AGENT_AUTH", 1, "Have libssh2 with ssh-agent support");
 			AC_DEFINE("PHP_SSH2_SESSION_TIMEOUT", 1, "Have libssh2 with session timeout support");
-			if (CHECK_FUNC_IN_HEADER("libssh2.h", "libssh2_channel_signal_ex", PHP_SWOOLE_SSH2)) {
+			if (CHECK_FUNC_IN_HEADER("libssh2.h", "libssh2_channel_signal_ex", PHP_SWOOLE_SSH2 + "\\include")) {
 				AC_DEFINE("PHP_SSH2_CHANNEL_SIGNAL", 1, "Have libssh2 with channel signal support");
 			}
 		}
@@ -305,8 +305,8 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for SQLite
 	if (PHP_SWOOLE_SQLITE == "yes") {
-		if (CHECK_LIB("sqlite3.lib", "swoole", PHP_SQLITE_DIR + "\\lib") &&
-			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE", PHP_SQLITE_DIR + "\\include")) {
+		if (CHECK_LIB("sqlite3.lib", "swoole", PHP_SWOOLE_SQLITE_DIR + "\\lib") &&
+			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE_SWOOLE", PHP_SQLITE_DIR + "\\include")) {
 			AC_DEFINE("HAVE_SW_PDO_SQLITELIB", 1, "Define to 1 if you have the pdo_sqlite extension enabled");
 			AC_DEFINE("SW_USE_SQLITE", 1, "Enable SQLite support");
 		}
