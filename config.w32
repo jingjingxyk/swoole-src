@@ -228,8 +228,8 @@ if (PHP_SWOOLE != "no") {
 	CHECK_LIB("zlib_a.lib;zlib.lib", "swoole", null);
 
     if (PHP_SWOOLE_NGHTTP2_DIR != "no") {
-        CHECK_HEADER_ADD_INCLUDE("nghttp2/nghttp2.h", "CFLAGS_SWOOLE", PHP_NGHTTP2_DIR + "\\include")
-        CHECK_LIB("nghttp2.lib", "swoole", PHP_NGHTTP2_DIR + "\\lib")
+        CHECK_HEADER_ADD_INCLUDE("nghttp2/nghttp2.h", "CFLAGS_SWOOLE", PHP_SWOOLE_NGHTTP2_DIR + "\\include")
+        CHECK_LIB("nghttp2.lib", "swoole", PHP_SWOOLE_NGHTTP2_DIR + "\\lib")
     } else {
     	CHECK_HEADER_ADD_INCLUDE("nghttp2/nghttp2.h", "CFLAGS_SWOOLE", null);
     	CHECK_LIB("nghttp2.lib", "swoole", null);
