@@ -26,7 +26,6 @@ ARG_WITH("swoole-pgsql-dir", "dir of pgsql", PHP_PHP_BUILD);
 ARG_WITH("swoole-sqlite-dir", "dir of sqlite3", PHP_PHP_BUILD);
 
 
-
 if (PHP_SWOOLE != "no") {
 	// Calculate PHP version ID (e.g., PHP 8.4 -> 84, PHP 8.5 -> 85)
 	var PHP_VERSION_ID = parseInt(PHP_VERSION + "" + PHP_MINOR_VERSION);
