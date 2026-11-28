@@ -12,7 +12,7 @@ ARG_ENABLE("swoole-dev", "enable Swoole developer build flags", "no");
 ARG_ENABLE("swoole-curl", "enable Swoole CURL support", "no");
 ARG_ENABLE("swoole-pgsql", "enable postgresql support", "no");
 ARG_WITH("swoole-firebird", "enable firebird support", "no");
-ARG_ENABLE("swoole-ssh2", "enable ssh2 support", PHP_PHP_BUILD);
+ARG_ENABLE("swoole-ssh2", "enable ssh2 support", "no");
 ARG_ENABLE("swoole-ftp", "enable Async FTP support", "no");
 ARG_ENABLE("thread-context", "use thread context", "no");
 ARG_ENABLE("swoole-thread", "enable swoole thread support", "no");
