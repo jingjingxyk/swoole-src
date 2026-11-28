@@ -21,6 +21,11 @@ ARG_ENABLE("swoole-sqlite", "enable sqlite support", "no");
 ARG_ENABLE("swoole-odbc", "enable odbc support", "no");
 ARG_WITH("swoole-oracle", "enable oracle support", "no");
 ARG_WITH("nghttp2-dir", "dir of nghttp2", "no");
+ARG_WITH("cares_dir", "dir of cares", "no");
+ARG_WITH("pgsql_dir", "dir of pgsql", "no");
+ARG_WITH("sqlite3_dir", "dir of sqlite3", "no");
+ARG_WITH("test_dir", "dir of sqlite3", "PHP_PHP_BUILD");
+
 
 if (PHP_SWOOLE != "no") {
 	// Calculate PHP version ID (e.g., PHP 8.4 -> 84, PHP 8.5 -> 85)
@@ -232,8 +237,8 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for c-ares
 	if (PHP_CARES == "yes") {
-		if (CHECK_LIB("cares.lib", "swoole", PHP_CARES_DIR) &&
-			CHECK_HEADER_ADD_INCLUDE("ares.h", "CFLAGS_SWOOLE", PHP_CARES_DIR)) {
+		if (CHECK_LIB("cares.lib", "swoole") &&
+			CHECK_HEADER_ADD_INCLUDE("ares.h", "CFLAGS_SWOOLE")) {
 			AC_DEFINE("SW_USE_CARES", 1, "Enable c-ares support");
 			AC_DEFINE("HAVE_CARES", 1, "Have c-ares");
 		}
@@ -246,8 +251,8 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for PostgreSQL
 	if (PHP_SWOOLE_PGSQL == "yes") {
-		if (CHECK_LIB("libpq.lib", "swoole", PHP_PGSQL_DIR) &&
-			CHECK_HEADER_ADD_INCLUDE("libpq-fe.h", "CFLAGS_SWOOLE", PHP_PGSQL_DIR)) {
+		if (CHECK_LIB("libpq.lib", "swoole") &&
+			CHECK_HEADER_ADD_INCLUDE("libpq-fe.h", "CFLAGS_SWOOLE")) {
 			AC_DEFINE("SW_USE_PGSQL", 1, "Enable PostgreSQL support");
 		}
 	}
@@ -300,8 +305,8 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for SQLite
 	if (PHP_SWOOLE_SQLITE == "yes") {
-		if (CHECK_LIB("sqlite3.lib", "swoole", null) &&
-			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE", null)) {
+		if (CHECK_LIB("sqlite3.lib", "swoole") &&
+			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE")) {
 			AC_DEFINE("HAVE_SW_PDO_SQLITELIB", 1, "Define to 1 if you have the pdo_sqlite extension enabled");
 			AC_DEFINE("SW_USE_SQLITE", 1, "Enable SQLite support");
 		}
