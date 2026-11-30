@@ -21,10 +21,10 @@ ARG_ENABLE("swoole-sqlite", "enable sqlite support", "no");
 ARG_ENABLE("swoole-odbc", "enable odbc support", "no");
 ARG_WITH("swoole-oracle", "enable oracle support", "no");
 ARG_WITH("swoole-nghttp2-dir", "dir of nghttp2", "no");
-ARG_WITH("swoole-cares-dir", "dir of cares", PHP_PHP_BUILD);
-ARG_WITH("swoole-pgsql-dir", "dir of pgsql", PHP_PHP_BUILD);
-ARG_WITH("swoole-sqlite-dir", "dir of sqlite3", PHP_PHP_BUILD);
-ARG_WITH("swoole-ssh2-dir", "dir of ssh2", PHP_PHP_BUILD);
+ARG_WITH("swoole-cares-dir", "dir of cares", "no");
+ARG_WITH("swoole-pgsql-dir", "dir of pgsql", "no");
+ARG_WITH("swoole-sqlite-dir", "dir of sqlite3", "no");
+ARG_WITH("swoole-ssh2-dir", "dir of ssh2", "no");
 
 
 if (PHP_SWOOLE != "no") {
@@ -237,6 +237,9 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for c-ares
 	if (PHP_CARES == "yes") {
+	    if (PHP_SWOOLE_CARES_DIR == "no") {
+	        PHP_SWOOLE_CARES_DIR = PHP_PHP_BUILD
+	    }
 		if (CHECK_LIB("cares.lib", "swoole", PHP_SWOOLE_CARES_DIR + "\\lib") &&
 			CHECK_HEADER_ADD_INCLUDE("ares.h", "CFLAGS_SWOOLE", PHP_SWOOLE_CARES_DIR + "\\include")) {
 			AC_DEFINE("SW_USE_CARES", 1, "Enable c-ares support");
@@ -251,6 +254,9 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for PostgreSQL
 	if (PHP_SWOOLE_PGSQL == "yes") {
+        if (PHP_SWOOLE_PGSQL_DIR == "no") {
+            PHP_SWOOLE_PGSQL_DIR = PHP_PHP_BUILD
+        }
 		if (CHECK_LIB("libpq.lib", "swoole", PHP_SWOOLE_PGSQL_DIR + "\\lib") &&
 			CHECK_HEADER_ADD_INCLUDE("libpq-fe.h", "CFLAGS_SWOOLE", PHP_SWOOLE_PGSQL_DIR + "\\lib")) {
 			AC_DEFINE("SW_USE_PGSQL", 1, "Enable PostgreSQL support");
@@ -266,6 +272,9 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for SSH2
 	if (PHP_SWOOLE_SSH2 != "no") {
+        if (PHP_SWOOLE_SSH2_DIR == "no") {
+            PHP_SWOOLE_SSH2_DIR = PHP_PHP_BUILD
+        }
 		if (CHECK_LIB("ssh2.lib", "swoole", PHP_SWOOLE_SSH2_DIR + "\\lib") &&
 			CHECK_HEADER_ADD_INCLUDE("libssh2.h", "CFLAGS_SWOOLE", PHP_SWOOLE_SSH2_DIR + "\\include")) {
 			AC_DEFINE("SW_HAVE_SSH2LIB", 1, "Have libssh2");
@@ -305,6 +314,9 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for SQLite
 	if (PHP_SWOOLE_SQLITE == "yes") {
+        if (PHP_SWOOLE_SQLITE_DIR == "no") {
+            PHP_SWOOLE_SQLITE_DIR = PHP_PHP_BUILD
+        }
 		if (CHECK_LIB("sqlite3.lib", "swoole", PHP_SWOOLE_SQLITE_DIR + "\\lib") &&
 			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE_SWOOLE", PHP_SQLITE_DIR + "\\include")) {
 			AC_DEFINE("HAVE_SW_PDO_SQLITELIB", 1, "Define to 1 if you have the pdo_sqlite extension enabled");
