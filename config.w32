@@ -315,10 +315,10 @@ if (PHP_SWOOLE != "no") {
 	// Check for SQLite
 	if (PHP_SWOOLE_SQLITE == "yes") {
         if (PHP_SWOOLE_SQLITE_DIR == "no") {
-            PHP_SWOOLE_SQLITE_DIR = PHP_PHP_BUILD
+            PHP_SWOOLE_SQLITE_DIR = PHP_PHP_BUILD ;
         }
 		if (CHECK_LIB("sqlite3.lib", "swoole", PHP_SWOOLE_SQLITE_DIR + "\\lib") &&
-			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE_SWOOLE", PHP_SQLITE_DIR + "\\include")) {
+			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE_SWOOLE", PHP_SWOOLE_SQLITE_DIR + "\\include")) {
 			AC_DEFINE("HAVE_SW_PDO_SQLITELIB", 1, "Define to 1 if you have the pdo_sqlite extension enabled");
 			AC_DEFINE("SW_USE_SQLITE", 1, "Enable SQLite support");
 		}
