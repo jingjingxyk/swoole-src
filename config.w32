@@ -314,7 +314,7 @@ if (PHP_SWOOLE != "no") {
 	// Check for SQLite
 	if (PHP_SWOOLE_SQLITE == "yes") {
 
-	    f (PHP_PDO_PGSQL != "no") {
+	    if (PHP_PDO_PGSQL != "no") {
             ERROR("swoole conflicts with pdo_pgsql. Please disable pdo_pgsql to proceed.");
         }
 
