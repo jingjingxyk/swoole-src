@@ -91,6 +91,7 @@ class Channel;
 namespace http2 {
 class Stream;
 class Session;
+class HeaderTurn;
 }  // namespace http2
 
 namespace http {
@@ -192,8 +193,6 @@ struct Context {
 
     zval zsocket;
     uint32_t stream_id;
-    // One deadline covers HTTP/2 write-lock, flow-control and socket waits.
-    double http2_write_deadline = 0;
     bool http2_send_result = true;
     std::shared_ptr<Http2HeaderSnapshot> http2_header_snapshot;
     String *write_buffer;
@@ -341,6 +340,8 @@ class Cookie {
 }  // namespace http
 
 namespace http2 {
+class WriteOperation;
+
 class Stream {
   public:
     enum class ReceivePhase : uint8_t { HEADERS, BODY, TRAILERS, COMPLETE };
@@ -361,20 +362,27 @@ class Stream {
     Stream(const Session *client, uint32_t _id);
     ~Stream();
 
-    bool send_header(const String *body, bool end_stream, const std::shared_ptr<Session> &session) const;
+    bool send_header(const String *body,
+                     bool end_stream,
+                     const std::shared_ptr<Session> &session,
+                     const WriteOperation &operation) const;
     bool send_body(const String *body,
                    bool end_stream,
                    const std::shared_ptr<Session> &session,
+                   const WriteOperation &operation,
                    off_t offset = 0,
                    size_t length = 0);
-    bool send_end_stream_data_frame(const std::shared_ptr<Session> &session) const;
-    bool send_trailer(const std::shared_ptr<Session> &session) const;
+    bool send_end_stream_data_frame(const std::shared_ptr<Session> &session, const WriteOperation &operation) const;
+    bool send_trailer(const std::shared_ptr<Session> &session, const WriteOperation &operation) const;
 
     bool reset(uint32_t error_code) const;
 
   private:
-    bool send_header_block(const String *frame) const;
-    bool send_frame(const char *frame, size_t length, bool data_frame) const;
+    bool send_header_block(const String *frame,
+                           const std::shared_ptr<Session> &session,
+                           const WriteOperation &operation) const;
+    // A header block passes the connection's turn; DATA passes nullptr
+    bool send_frame(const char *frame, size_t length, HeaderTurn *turn, const WriteOperation &operation) const;
 };
 
 class Session : public std::enable_shared_from_this<Session> {
@@ -397,9 +405,12 @@ class Session : public std::enable_shared_from_this<Session> {
     uint32_t continuation_stream_id = 0;
     bool shutting_down;
     bool is_coro;
+    // The coroutine server's write lock, or the async server's header turn
     std::unique_ptr<coroutine::Channel> write_lock;
     long write_owner = 0;
     long reader_cid = 0;
+    // Capture configuration before a writer temporarily replaces the shared socket's timeout.
+    double write_timeout = 0;
     std::string queued_frames;
     bool queued_partial = false;
     bool terminating = false;
@@ -494,6 +505,10 @@ void php_zlib_free(voidpf opaque, voidpf address);
 #ifdef SW_HAVE_BROTLI
 void *php_brotli_alloc(void *opaque, size_t size);
 void php_brotli_free(void *opaque, void *address);
+#endif
+
+#ifdef SW_HAVE_COMPRESSION
+bool http_response_vary_contains_encoding(const char *value, size_t length);
 #endif
 
 static sw_inline nghttp2_mem *php_nghttp2_mem() {

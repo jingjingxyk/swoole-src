@@ -62,19 +62,24 @@
 #include <list>
 #include <functional>
 #include <mutex>
+#include <utility>
 
 typedef unsigned long ulong_t;
 
 #if defined(__GNUC__)
 #if __GNUC__ >= 3
 #define sw_inline inline __attribute__((always_inline))
+#define sw_noinline __attribute__((noinline))
 #else
 #define sw_inline inline
+#define sw_noinline
 #endif
 #elif defined(_MSC_VER)
 #define sw_inline __forceinline
+#define sw_noinline __declspec(noinline)
 #else
 #define sw_inline inline
+#define sw_noinline
 #endif
 
 #if defined(__GNUC__) && __GNUC__ >= 4
@@ -215,6 +220,11 @@ void *sw_realloc(void *ptr, size_t size);
 
 /*-------------------------------Declare Struct--------------------------------*/
 namespace swoole {
+// Bindings may unwind a forked native loop back to their VM for orderly process shutdown.
+// This control-flow marker must pass through inherited fork_exec() wrappers, including
+// the manager's wrapper in a worker child. It does not own the VM's exception or exit state.
+struct ProcessExitException {};
+
 class MemoryPool;
 class Reactor;
 class String;
@@ -245,6 +255,8 @@ struct EventData;
 struct DataHead;
 typedef int (*ReactorHandler)(Reactor *reactor, Event *event);
 typedef std::function<void(void *)> Callback;
+// Releases the data of a task that is dropped without running.
+typedef void (*Cleanup)(void *);
 typedef std::function<void(Timer *, TimerNode *)> TimerCallback;
 }  // namespace swoole
 
@@ -716,18 +728,22 @@ struct NameResolver {
         bool cluster_ = false;
         bool final_ = false;
         bool exhausted = false;
-        std::function<void(Context *ctx)> dtor;
+        // reset() detaches the owned pointer before invoking this, so a destructor that re-enters
+        // the context (PHP destructors can run arbitrary code) cannot free the data twice.
+        std::function<void(void *data)> dtor;
         const void *resolver = nullptr;
         std::string name;
         int family = 0;
         std::shared_ptr<void> resolver_owner;
 
         void reset() {
-            if (private_data && dtor) {
-                dtor(this);
-            }
+            void *data = private_data;
+            auto dtor_fn = std::move(dtor);
             private_data = nullptr;
             dtor = nullptr;
+            if (data && dtor_fn) {
+                dtor_fn(data);
+            }
             resolver = nullptr;
             resolver_owner.reset();
             cluster_ = final_ = false;
@@ -950,7 +966,8 @@ SW_API int swoole_event_add(swoole::network::Socket *socket, int events);
 SW_API int swoole_event_set(swoole::network::Socket *socket, int events);
 SW_API int swoole_event_add_or_update(swoole::network::Socket *socket, int event);
 SW_API int swoole_event_del(swoole::network::Socket *socket);
-SW_API void swoole_event_defer(const swoole::Callback &cb, void *private_data);
+// discard is called instead of cb if the task is dropped without running (e.g. the reactor is destroyed first)
+SW_API void swoole_event_defer(const swoole::Callback &cb, void *private_data, swoole::Cleanup discard = nullptr);
 SW_API ssize_t swoole_event_write(swoole::network::Socket *socket, const void *data, size_t len);
 SW_API ssize_t swoole_event_writev(swoole::network::Socket *socket, const iovec *iov, size_t iovcnt);
 SW_API swoole::network::Socket *swoole_event_get_socket(int fd);

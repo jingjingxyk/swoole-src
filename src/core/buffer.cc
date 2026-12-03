@@ -18,9 +18,26 @@
 #include "swoole_buffer.h"
 
 #include <memory>
+#include <new>
 #include <stdexcept>
 
 namespace swoole {
+
+namespace {
+struct BufferChunkDeleter {
+    void operator()(BufferChunk *chunk) const {
+        if (chunk->type == BufferChunk::TYPE_DATA && chunk->size > 0) {
+            // Buffer::alloc() owns the header and trailing bytes in one allocation. Standalone
+            // BufferChunk instances still use their constructor/destructor's separate array.
+            chunk->value.str = nullptr;
+            chunk->~BufferChunk();
+            ::operator delete(chunk);
+        } else {
+            delete chunk;
+        }
+    }
+};
+}  // namespace
 
 BufferChunk::BufferChunk(Type type, uint32_t size) : type(type), size(size) {
     if (type == TYPE_DATA && size > 0) {
@@ -42,22 +59,54 @@ Buffer::Buffer(uint32_t _chunk_size) {
 }
 
 BufferChunk *Buffer::alloc(BufferChunk::Type type, uint32_t size) {
-    auto chunk = std::make_unique<BufferChunk>(type, size);
-    queue_.push(chunk.get());
+    std::unique_ptr<BufferChunk, BufferChunkDeleter> chunk;
+    if (type == BufferChunk::TYPE_DATA && size > 0) {
+        if (sw_unlikely(size > SIZE_MAX - sizeof(BufferChunk))) {
+            throw std::length_error("buffer chunk allocation overflows size_t");
+        }
+        const auto free_storage = [](void *ptr) { ::operator delete(ptr); };
+        std::unique_ptr<void, decltype(free_storage)> storage(::operator new(sizeof(BufferChunk) + size), free_storage);
+        // Construct with no separate payload. Both owners protect queue insertion failures,
+        // while the byte address remains stable until this chunk is popped or destroyed.
+        chunk.reset(::new (storage.get()) BufferChunk(type, 0));
+        chunk->size = size;
+        chunk->value.str = static_cast<char *>(storage.release()) + sizeof(BufferChunk);
+    } else {
+        chunk.reset(new BufferChunk(type, size));
+    }
+    queue_.push_back(chunk.get());
     return chunk.release();
 }
 
 void Buffer::pop() {
     BufferChunk *chunk = queue_.front();
     total_length -= chunk->length;
-    delete chunk;
-    queue_.pop();
+    BufferChunkDeleter{}(chunk);
+    queue_.pop_front();
 }
 
 Buffer::~Buffer() {
     while (!queue_.empty()) {
         pop();
     }
+}
+
+size_t Buffer::peek_iov(iovec *iov, size_t max_count, size_t max_bytes) const {
+    size_t count = 0;
+    size_t bytes = 0;
+    for (const auto *chunk : queue_) {
+        if (count == max_count || bytes == max_bytes || chunk->type != BufferChunk::TYPE_DATA) {
+            break;
+        }
+        const auto remaining = chunk->length - chunk->offset;
+        if (remaining == 0) {
+            continue;
+        }
+        const auto length = std::min<size_t>(remaining, max_bytes - bytes);
+        iov[count++] = {chunk->value.str + chunk->offset, length};
+        bytes += length;
+    }
+    return count;
 }
 
 void Buffer::append(const char *data, uint32_t size) {
@@ -98,7 +147,7 @@ void Buffer::append(const iovec *iov, size_t iovcnt, off_t offset) {
     size_t length = 0;
     for (size_t i = 0; i < iovcnt; i++) {
         if (sw_unlikely(iov[i].iov_len == 0)) {
-            throw std::invalid_argument("iovec entry length must be positive");
+            continue;
         }
         assert(iov[i].iov_base != nullptr);
         if (sw_unlikely(iov[i].iov_len > SIZE_MAX - length)) {

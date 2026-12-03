@@ -14,56 +14,87 @@
   +----------------------------------------------------------------------+
  */
 
-/* $Id: 18abfc0c7b50c44820d1845ab78fe497064b7739 */
+/* $Id: a3400fdb4ab6f661fc5c6944acc5c7ad8aeec04a */
 
 #ifndef SWOOLE_LIBRARY_H
 #define SWOOLE_LIBRARY_H
 
 #include "zend_exceptions.h"
+#include "zend_observer.h"
 
-#if PHP_VERSION_ID < 80000
-typedef zval zend_source_string_t;
-#else
-typedef zend_string zend_source_string_t;
-#endif
-
-#if PHP_VERSION_ID < 80200
-#define ZEND_COMPILE_POSITION_DC
-#define ZEND_COMPILE_POSITION_RELAY_C
-#else
-#define ZEND_COMPILE_POSITION_DC , zend_compile_position position
-#define ZEND_COMPILE_POSITION_RELAY_C , position
-#endif
-
-#if PHP_VERSION_ID < 80000
-#define ZEND_STR_CONST
-#else
-#define ZEND_STR_CONST const
-#endif
-
-
-static zend_op_array *(*old_compile_string)(zend_source_string_t *source_string, ZEND_STR_CONST char *filename ZEND_COMPILE_POSITION_DC);
-
-static inline zend_op_array *_compile_string(zend_source_string_t *source_string, ZEND_STR_CONST char *filename ZEND_COMPILE_POSITION_DC) {
+// Match a top-level code execution frame, including lazy loading from an existing PHP scope.
+// Invoke the engine for this frame directly: changing zend_execute_ex would affect other VMs
+// already executing PHP while a new Swoole thread is still inside request startup.
+static inline void _execute_library(zend_op_array *op_array, zval *retval) {
     if (UNEXPECTED(EG(exception))) {
-        zend_exception_error(EG(exception), E_ERROR);
-        return NULL;
+        return;
     }
-    zend_op_array *opa = old_compile_string(source_string, filename ZEND_COMPILE_POSITION_RELAY_C);
-    opa->type = ZEND_USER_FUNCTION;
-    return opa;
+    auto *previous = EG(current_execute_data);
+    auto *object = zend_get_this_object(previous);
+    uint32_t flags = ZEND_CALL_TOP_CODE | ZEND_CALL_HAS_SYMBOL_TABLE;
+    if (object) {
+        flags |= ZEND_CALL_HAS_THIS;
+    }
+    void *scope = object ? static_cast<void *>(object) : static_cast<void *>(zend_get_called_scope(previous));
+    auto *frame = zend_vm_stack_push_call_frame(flags, reinterpret_cast<zend_function *>(op_array), 0, scope);
+    frame->symbol_table = previous ? zend_rebuild_symbol_table() : &EG(symbol_table);
+    zend_init_code_execute_data(frame, op_array, retval);
+    ZEND_OBSERVER_FCALL_BEGIN(frame);
+    execute_ex(frame);
+    zend_vm_stack_free_call_frame(frame);
 }
 
 static inline zend_bool _eval(const char *code, const char *filename) {
-    if (!old_compile_string) {
-        old_compile_string = zend_compile_string;
+    if (UNEXPECTED(EG(exception))) {
+        zend_exception_error(EG(exception), E_ERROR);
+        return false;
     }
-    // overwrite
-    zend_compile_string = _compile_string;
-    int ret = (zend_eval_stringl((char *) code, strlen(code), NULL, (char *) filename) == SUCCESS);
-    // recover
-    zend_compile_string = old_compile_string;
-    return ret;
+    auto *source = zend_string_init(code, strlen(code), false);
+    const auto compiler_options = CG(compiler_options);
+    zend_op_array *op_array;
+    CG(compiler_options) = ZEND_COMPILE_DEFAULT_FOR_EVAL;
+    // Keep the installed compiler hook, but never replace its process-global function pointer.
+    // Compiler options and executor globals belong to this request's Zend VM in a ZTS build.
+    zend_try {
+        op_array = zend_compile_string(source, filename, ZEND_COMPILE_POSITION_AFTER_OPEN_TAG);
+    }
+    zend_catch {
+        CG(compiler_options) = compiler_options;
+        zend_string_release(source);
+        zend_bailout();
+    }
+    zend_end_try();
+    CG(compiler_options) = compiler_options;
+    zend_string_release(source);
+    if (UNEXPECTED(!op_array)) {
+        return false;
+    }
+    // Embedded library code is trusted extension code. Preserve its existing non-eval type
+    // without installing a compiler wrapper visible to unrelated eval() calls in other threads.
+    op_array->type = ZEND_USER_FUNCTION;
+    op_array->scope = zend_get_executed_scope();
+    const auto no_extensions = EG(no_extensions);
+    EG(no_extensions) = 1;
+    bool bailed_out = false;
+    zend_try {
+        zval retval;
+        ZVAL_UNDEF(&retval);
+        _execute_library(op_array, &retval);
+        zval_ptr_dtor(&retval);
+        zend_destroy_static_vars(op_array);
+    }
+    zend_catch {
+        bailed_out = true;
+    }
+    zend_end_try();
+    EG(no_extensions) = no_extensions;
+    destroy_op_array(op_array);
+    efree(op_array);
+    // Zend bailout skips C++ destructors; all owned state above must be released explicitly.
+    if (UNEXPECTED(bailed_out)) {
+        zend_bailout();
+    }
+    return true;
 }
 
 #endif
@@ -5355,6 +5386,7 @@ static const char* swoole_library_source_core_curl_handler =
     "{\n"
     "    // libcurl error 65 is not exposed as a PHP constant on every supported version.\n"
     "    private const ERROR_SEND_FAIL_REWIND = 65;\n"
+    "\n"
     "    private const READFUNC_ABORT = 0x10000000;\n"
     "\n"
     "    private const DEFAULT_INFO = [\n"
@@ -6301,12 +6333,12 @@ static const char* swoole_library_source_core_curl_handler =
     "     */\n"
     "    private function readCallbackUpload($stream, int $size, ?float $deadline, float $timeBegin): ?int\n"
     "    {\n"
-    "        $read = $this->readFunction;\n"
-    "        $input = $this->infile;\n"
+    "        $read   = $this->readFunction;\n"
+    "        $input  = $this->infile;\n"
     "        $length = 0;\n"
     "        while ($size < 0 || $length < $size) {\n"
     "            $limit = $size < 0 ? 8192 : min(8192, $size - $length);\n"
-    "            $data = $read($this, $input, $limit);\n"
+    "            $data  = $read($this, $input, $limit);\n"
     "            if ($deadline !== null && self::remainingTimeout($deadline) <= 0) {\n"
     "                $this->setTimeoutError($timeBegin);\n"
     "                return null;\n"
@@ -6457,13 +6489,14 @@ static const char* swoole_library_source_core_curl_handler =
     "            if ($sendBody && $this->readFunction !== null && ($method === 'PUT' || $this->postData === null)\n"
     "                && $callbackUpload === null) {\n"
     "                // A seekable temporary stream provides a content length and can be replayed on redirects.\n"
-    "                $callbackUpload = fopen('php://temp', 'w+b');\n"
-    "                if ($callbackUpload === false) {\n"
+    "                $upload = fopen('php://temp', 'w+b');\n"
+    "                if ($upload === false) {\n"
     "                    $this->setError(CURLE_READ_ERROR, 'Failed to open a temporary upload stream');\n"
     "                    return false;\n"
     "                }\n"
-    "                $size = $method === 'PUT' ? $this->infileSize : -1;\n"
-    "                $infileLength = $this->readCallbackUpload($callbackUpload, $size, $deadline, $timeBegin);\n"
+    "                $callbackUpload = $upload;\n"
+    "                $size           = $method === 'PUT' ? $this->infileSize : -1;\n"
+    "                $infileLength   = $this->readCallbackUpload($callbackUpload, $size, $deadline, $timeBegin);\n"
     "                if ($infileLength === null) {\n"
     "                    return false;\n"
     "                }\n"

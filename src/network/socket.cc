@@ -28,6 +28,7 @@
 #include <limits>
 #include <utility>
 #include <memory>
+#include <stdexcept>
 
 namespace swoole {
 namespace network {
@@ -39,16 +40,43 @@ double Socket::default_write_timeout = SW_SOCKET_DEFAULT_WRITE_TIMEOUT;
 uint32_t Socket::default_buffer_size = SW_SOCKET_BUFFER_SIZE;
 
 IOVector::IOVector(const iovec *_iov, int _iovcnt) {
-    iov = new iovec[_iovcnt + _iovcnt];
+    if (sw_unlikely(_iovcnt < 0)) {
+        throw std::invalid_argument("iovec count must not be negative");
+    }
+    iov = _iovcnt <= inline_capacity ? inline_iov : new iovec[static_cast<size_t>(_iovcnt) * 2];
     iov_iterator = iov + _iovcnt;
     count = remain_count = _iovcnt;
 
-    memcpy(iov, _iov, sizeof(*_iov) * _iovcnt);
-    memcpy(iov_iterator, _iov, sizeof(*_iov) * _iovcnt);
+    if (_iovcnt > 0) {
+        memcpy(iov, _iov, sizeof(*_iov) * _iovcnt);
+        memcpy(iov_iterator, _iov, sizeof(*_iov) * _iovcnt);
+    }
 }
 
 IOVector::~IOVector() {
-    delete[] iov;
+    if (count > inline_capacity) {
+        delete[] iov;
+    }
+}
+
+size_t IOVector::gather(char *buf, size_t capacity) const {
+    size_t total = 0;
+    int n = 0;
+    while (n < remain_count && iov_iterator[n].iov_len <= capacity - total) {
+        total += iov_iterator[n].iov_len;
+        n++;
+    }
+    if (n < 2) {
+        return 0;
+    }
+    size_t offset = 0;
+    SW_LOOP_N(n) {
+        if (iov_iterator[i].iov_len > 0) {
+            memcpy(buf + offset, iov_iterator[i].iov_base, iov_iterator[i].iov_len);
+            offset += iov_iterator[i].iov_len;
+        }
+    }
+    return total;
 }
 
 void IOVector::update_iterator(ssize_t _n) {
@@ -73,7 +101,8 @@ void IOVector::update_iterator(ssize_t _n) {
             // update remain_count, index, offset_bytes
             remain_count -= _index;
             index += _index;
-            offset_bytes = i > 0 ? 0 : offset_bytes;
+            // The progress inside the current element only accumulates while the iterator stays on it.
+            offset_bytes = _index > 0 ? 0 : offset_bytes;
             offset_bytes += _offset_bytes;
             if (remain_count == 0) {
                 // iov should not be modified, prevent valgrind from checking for invalid read
@@ -236,19 +265,24 @@ int Socket::sendfile_sync(const char *filename, off_t offset, size_t length) {
 }
 
 ssize_t Socket::writev_sync(const struct iovec *iov, size_t iovcnt) {
-    ssize_t bytes = 0;
+    IOVector io_vector(iov, static_cast<int>(iovcnt));
+    size_t bytes = 0;
 
     auto rv = wait_for(
-        [this, &bytes, iov, iovcnt]() {
-            ssize_t n = writev(iov, iovcnt);
+        [this, &bytes, &io_vector]() {
+            if (io_vector.get_remain_count() == 0) {
+                return SW_READY;
+            }
+            ssize_t n = writev(&io_vector);
             CHECK_RETURN_VALUE(n, SW_READY);
-            bytes = n;
-            return SW_READY;
+            bytes += n;
+            // A short write must be completed, otherwise the peer receives a truncated record.
+            return io_vector.get_remain_count() > 0 ? SW_CONTINUE : SW_READY;
         },
         SW_EVENT_WRITE,
         sec2msec(write_timeout));
 
-    return rv ? bytes : -1;
+    return rv ? static_cast<ssize_t>(bytes) : -1;
 }
 
 swReturnCode Socket::connect_async(const Address &sa) {
@@ -435,6 +469,7 @@ ssize_t Socket::recvfrom(char *buf, size_t len, int flags, sockaddr *addr, sockl
 }
 
 ssize_t Socket::recvfrom_sync(char *buf, size_t len, int flags, Address *sa) {
+    sa->len = sizeof(sa->addr);
     return recvfrom_sync(buf, len, flags, &sa->addr.ss, &sa->len);
 }
 
@@ -881,6 +916,14 @@ int Socket::handle_sendfile() {
 /**
  * send buffer to client
  */
+static inline void record_sent_bytes(Socket *socket, size_t bytes) {
+    socket->total_send_bytes += bytes;
+    if (socket->send_timer || socket->recv_timer) {
+        // Server idle tracking also uses the receive timer for send-only traffic.
+        socket->last_sent_time = time<std::chrono::milliseconds>(true);
+    }
+}
+
 int Socket::handle_send() {
     Buffer *buffer = out_buffer;
     BufferChunk *chunk = buffer->front();
@@ -891,7 +934,50 @@ int Socket::handle_send() {
         return SW_OK;
     }
 
-    ssize_t ret = send(chunk->value.str + chunk->offset, sendn, 0);
+    constexpr size_t max_batch_count = 16;
+    constexpr size_t max_batch_bytes = 64 * 1024;
+    iovec vectors[max_batch_count];
+    size_t count = 0;
+    // This queue can also contain datagram IPC records. Only ordinary streams may gather several chunks into one write.
+    if (is_stream() && buffer->count() > 1) {
+        if (!ssl) {
+            if (sendn < max_batch_bytes) {
+                count = buffer->peek_iov(vectors, max_batch_count, max_batch_bytes);
+            }
+        } else {
+            // Small chunks go out as one TLS record instead of one record each. A retry after WANT_READ/WANT_WRITE
+            // must present the same plaintext length, so it gathers exactly the span that was attempted before.
+            const size_t limit = ssl_write_span ? ssl_write_span : SW_SSL_BUFFER_SIZE;
+            if (sendn < limit) {
+                count = buffer->peek_iov(vectors, max_batch_count, limit);
+            }
+        }
+    }
+
+    ssize_t ret;
+    char tls_buffer[SW_SSL_BUFFER_SIZE];
+    if (count > 1 && ssl) {
+        size_t offset = 0;
+        for (size_t i = 0; i < count; ++i) {
+            memcpy(tls_buffer + offset, vectors[i].iov_base, vectors[i].iov_len);
+            offset += vectors[i].iov_len;
+        }
+        sendn = offset;
+        ret = send(tls_buffer, sendn, 0);
+    } else if (count > 1) {
+        sendn = 0;
+        for (size_t i = 0; i < count; ++i) {
+            sendn += vectors[i].iov_len;
+        }
+        do {
+            ret = writev(vectors, count);
+        } while (ret < 0 && sw_errno() == EINTR && !dont_restart);
+        if (ret > 0) {
+            record_sent_bytes(this, ret);
+        }
+    } else {
+        ret = send(chunk->value.str + chunk->offset, sendn, 0);
+    }
     if (ret < 0) {
         const int error = sw_errno();
         switch (catch_write_error(error)) {
@@ -900,6 +986,7 @@ int Socket::handle_send() {
             return SW_ERR;
         case SW_WAIT:
             send_wait = 1;
+            ssl_write_span = ssl ? sendn : 0;
             return SW_ERR;
         default:
             if (error == EINTR) {
@@ -912,16 +999,23 @@ int Socket::handle_send() {
             return SW_ERR;
         }
     }
-    // chunk full send
-    else if (ret == sendn) {
-        buffer->pop();
-    } else {
-        chunk->offset += ret;
-        // kernel is not fully processing and socket buffer is full
-        if (ret < sendn) {
-            send_wait = 1;
-            return SW_ERR;
+    ssl_write_span = 0;
+    // Consume the successful prefix once, preserving offsets when a short write ends
+    // inside a chunk. Control chunks remain queued until all earlier bytes are sent.
+    size_t remaining = ret;
+    while (remaining > 0) {
+        chunk = buffer->front();
+        const size_t available = chunk->length - chunk->offset;
+        if (remaining < available) {
+            chunk->offset += remaining;
+            break;
         }
+        remaining -= available;
+        buffer->pop();
+    }
+    if (ret < sendn) {
+        send_wait = 1;
+        return SW_ERR;
     }
     return SW_OK;
 }
@@ -1039,11 +1133,7 @@ ssize_t Socket::send(const void *_buf, size_t _n, int _flags) {
     } while (retval < 0 && (sw_errno() == EINTR && !dont_restart));
 
     if (retval > 0) {
-        total_send_bytes += retval;
-        if (send_timer || recv_timer) {
-            // Server idle tracking also uses the receive timer for send-only traffic.
-            last_sent_time = time<std::chrono::milliseconds>(true);
-        }
+        record_sent_bytes(this, retval);
     }
 
     swoole_trace_log(SW_TRACE_SOCKET, "send %ld/%ld bytes, errno=%d", retval, _n, sw_errno());
@@ -1113,7 +1203,7 @@ ssize_t Socket::writev(IOVector *io_vector) {
         if (ssl) {
             retval = ssl_writev(io_vector);
         } else {
-            retval = ::sw_writev(fd, io_vector->get_iterator(), io_vector->get_remain_count());
+            retval = writev(io_vector->get_iterator(), io_vector->get_remain_count());
             io_vector->update_iterator(retval);
         }
     } while (retval < 0 && sw_errno() == EINTR);
@@ -1665,8 +1755,10 @@ bool Socket::ssl_shutdown() {
         SSL_set_quiet_shutdown(ssl, 1);
     }
 
+    // Without SSL_SENT_SHUTDOWN, SSL_shutdown() sends close_notify so that the peer can tell a complete close from a
+    // truncated stream. SSL_RECEIVED_SHUTDOWN keeps it from waiting for the peer's reply.
     int mode = SSL_get_shutdown(ssl);
-    SSL_set_shutdown(ssl, mode | SSL_RECEIVED_SHUTDOWN | SSL_SENT_SHUTDOWN);
+    SSL_set_shutdown(ssl, mode | SSL_RECEIVED_SHUTDOWN | (ssl_quiet_shutdown ? SSL_SENT_SHUTDOWN : 0));
 
     int n = SSL_shutdown(ssl);
     ssl_closed_ = 1;
@@ -1677,6 +1769,11 @@ bool Socket::ssl_shutdown() {
     if (n != 1 && ERR_peek_error()) {
         sslerr = SSL_get_error(ssl, n);
         swoole_trace("SSL_get_error: %d", sslerr);
+    }
+    // A close_notify that cannot be sent right now (full buffer, peer gone) is dropped, the connection is closing.
+    if (sslerr == SSL_ERROR_WANT_WRITE || sslerr == SSL_ERROR_WANT_READ || sslerr == SSL_ERROR_SYSCALL) {
+        ERR_clear_error();
+        return false;
     }
 
     if (!(n == 1 || sslerr == 0 || sslerr == SSL_ERROR_ZERO_RETURN)) {
@@ -1868,9 +1965,16 @@ ssize_t Socket::ssl_readv(IOVector *io_vector) {
 
 ssize_t Socket::ssl_writev(IOVector *io_vector) {
     ssize_t retval, total_bytes = 0;
+    char gathered[SW_SSL_BUFFER_SIZE];
 
     do {
-        retval = ssl_send(io_vector->get_iterator()->iov_base, io_vector->get_iterator()->iov_len);
+        // A retry after WANT_READ/WANT_WRITE gathers the same bytes again, because the iterator has not moved.
+        const size_t gathered_bytes = io_vector->gather(gathered, sizeof(gathered));
+        if (gathered_bytes > 0) {
+            retval = ssl_send(gathered, gathered_bytes);
+        } else {
+            retval = ssl_send(io_vector->get_iterator()->iov_base, io_vector->get_iterator()->iov_len);
+        }
         total_bytes += retval > 0 ? retval : 0;
         io_vector->update_iterator(retval);
     } while (retval > 0 && io_vector->get_remain_count() > 0);
@@ -1896,6 +2000,11 @@ int Socket::ssl_create(SSLContext *ssl_context, int _flags) {
     } else if (_flags & SW_SSL_SERVER) {
         SSL_set_accept_state(ssl);
     }
+#ifdef SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
+    // Gathered writes are retried from a rebuilt buffer with the same content and length.
+    SSL_set_mode(ssl, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+#endif
+    ssl_write_span = 0;
     if (SSL_set_ex_data(ssl, swoole_ssl_get_ex_connection_index(), this) == 0) {
         swoole_warning("SSL_set_ex_data() failed");
         return SW_ERR;

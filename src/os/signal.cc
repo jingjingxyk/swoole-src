@@ -322,7 +322,7 @@ void swoole_signal_init_reactor(Reactor *reactor) {
 }
 
 namespace swoole {
-SignalGuard::SignalGuard(const std::vector<int> &signal_numbers, SignalHandler handler) : pid(getpid()) {
+SignalGuard::SignalGuard(const std::vector<int> &signal_numbers, SignalHandler handler, bool safety) : pid(getpid()) {
     // Allocate before changing signal state, then keep the whole set blocked until installation is complete.
     saved_signals.reserve(signal_numbers.size());
     sigset_t mask, previous, unblock;
@@ -349,7 +349,7 @@ SignalGuard::SignalGuard(const std::vector<int> &signal_numbers, SignalHandler h
         signals[signo].handler = handler;
         signals[signo].signo = signo;
         signals[signo].activated = true;
-        swoole_sigaction_set(signo, signal_handler_simple, false, true);
+        swoole_sigaction_set(signo, safety ? signal_handler_safety : signal_handler_simple, false, true);
 
 #ifdef HAVE_SIGNALFD
         saved.signalfd = sigismember(&signalfd_mask, signo);
@@ -456,7 +456,12 @@ static void swoole_signalfd_close() {
     if (!swoole_signalfd_is_available()) {
         return;
     }
-    signal_socket->fd = SW_BAD_SOCKET;
+    // Unregister while the descriptor is still valid, otherwise the reactor keeps a stale entry for it.
+    auto reactor = sw_reactor();
+    if (reactor && signal_socket->events && !signal_socket->removed) {
+        reactor->del(signal_socket);
+    }
+    signal_socket->move_fd();
     signal_socket->free();
     close(signal_fd);
     signal_socket = nullptr;
@@ -492,7 +497,10 @@ bool swoole_signalfd_setup(Reactor *reactor) {
     if (!reactor->isset_handler(SW_FD_SIGNAL, SW_EVENT_READ)) {
         reactor->set_handler(SW_FD_SIGNAL, SW_EVENT_READ, swoole_signalfd_event_callback);
         reactor->set_exit_condition(Reactor::EXIT_CONDITION_SIGNALFD, [](Reactor *reactor, size_t &event_num) -> bool {
-            event_num--;
+            // the signalfd registration does not keep the reactor alive, unless it has been removed already
+            if (signal_socket && signal_socket->events && event_num > 0) {
+                event_num--;
+            }
             return true;
         });
         reactor->add_destroy_callback([reactor](void *) {

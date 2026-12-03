@@ -114,6 +114,8 @@ struct Connection {
     // reading a fresh token from a cached Connection pointer could target a replacement session.
     SessionId session_id;
     //--------------------------------------------------------------
+    // Owner reactor: a high-water/overflow cycle is waiting to reach the low watermark.
+    // Reset this even without an Empty callback, so Full can fire on the next cycle.
     uint8_t high_watermark;
     uint8_t http_upgrade;
     uint8_t http2_stream;
@@ -638,6 +640,7 @@ struct ListenPort {
 
     explicit ListenPort(Server *server);
     ~ListenPort();
+    bool init_buffer_watermarks();
     int listen();
     void close();
     bool import(int sock);
@@ -1075,13 +1078,14 @@ class Server {
         THREAD_WORKER = 4,
     };
 
+    // Applications have configured these numeric values since before public named constants existed.
+    // Keep existing values stable when removing entries; do not renumber the remaining modes.
     enum DispatchMode {
         DISPATCH_ROUND = 1,
         DISPATCH_FDMOD = 2,
         DISPATCH_IDLE_WORKER = 3,
         DISPATCH_IPMOD = 4,
         DISPATCH_UIDMOD = 5,
-        DISPATCH_USERFUNC = 6,
         DISPATCH_CO_CONN_LB = 8,
         DISPATCH_CO_REQ_LB = 9,
         DISPATCH_CONCURRENT_LB = 10,
@@ -1275,12 +1279,19 @@ class Server {
      * server status
      */
     bool running = true;
+    /**
+     * Native-only option; PHP keeps ignoring zero-length datagrams for compatibility.
+     * Configure before startup. Empty DTLS datagrams are always ignored.
+     */
+    bool enable_empty_packet = false;
 
     int *cpu_affinity_available = nullptr;
     int cpu_affinity_available_num = 0;
 
 #ifndef _WIN32
-    UnixSocket *pipe_command = nullptr;
+    // Owns the command endpoints. MessageBus wrappers only borrow their descriptors.
+    // Declare the owner first so the member message_bus releases its wrappers before the pair.
+    std::unique_ptr<UnixSocket> pipe_command;
 #endif
     MessageBus message_bus;
 

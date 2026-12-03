@@ -144,14 +144,20 @@ struct Address {
     int get_port() const;
     void set_port(int _port);
     const char *get_addr() const;
+    // Unix addresses only. The pointer borrows sun_path; abstract names are not C strings.
+    const char *get_unix_path() const {
+        return addr.un.sun_path;
+    }
+    // Excludes pathname terminators/padding, preserves abstract-name bytes, and returns 0 for unnamed peers.
+    size_t get_unix_path_length() const;
     bool is_loopback_addr() const;
     bool empty() const;
 
-    in_addr *addr_v4() {
+    const in_addr *addr_v4() const {
         return &addr.inet_v4.sin_addr;
     }
 
-    in6_addr *addr_v6() {
+    const in6_addr *addr_v6() const {
         return &addr.inet_v6.sin6_addr;
     }
 
@@ -187,8 +193,16 @@ struct IOVector {
 
     IOVector(const iovec *_iov, int _iovcnt);
     ~IOVector();
+    IOVector(const IOVector &) = delete;
+    IOVector &operator=(const IOVector &) = delete;
 
     void update_iterator(ssize_t _n);
+
+    /**
+     * Copy the leading elements into buf as long as they fit completely, so that a small header and body can be
+     * written as one TLS record. Returns the copied length, or 0 if fewer than two elements fit.
+     */
+    size_t gather(char *buf, size_t capacity) const;
 
     iovec *get_iterator() const {
         return iov_iterator;
@@ -213,6 +227,12 @@ struct IOVector {
     size_t get_offset_bytes() const {
         return offset_bytes;
     }
+
+  private:
+    // Keep the original descriptors and the mutable cursor together. Most protocol writes
+    // contain only a header and body; larger vectors retain the dynamically allocated path.
+    static constexpr int inline_capacity = 4;
+    iovec inline_iov[inline_capacity * 2];
 };
 
 struct Socket {
@@ -231,6 +251,8 @@ struct Socket {
 
     uchar removed : 1;
     uchar silent_remove : 1;
+    // Plaintext length of an SSL_write() that returned WANT_READ/WANT_WRITE. The retry must present the same length.
+    uint32_t ssl_write_span = 0;
     uchar nonblock : 1;
     uchar cloexec : 1;
     uchar direct_send : 1;
@@ -420,7 +442,19 @@ struct Socket {
         }
         return static_cast<ssize_t>(bytes_sent);
 #else
+#ifdef MSG_NOSIGNAL
+        // Like send(), do not raise SIGPIPE when the peer is gone. Non-socket fds, such as pipes, fall back to writev().
+        msghdr msg = {};
+        msg.msg_iov = const_cast<iovec *>(iov);
+        msg.msg_iovlen = iovcnt;
+        ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = ::writev(fd, iov, iovcnt);
+        }
+        return n;
+#else
         return ::writev(fd, iov, iovcnt);
+#endif
 #endif
     }
 

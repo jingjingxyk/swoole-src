@@ -188,9 +188,29 @@ bool Coroutine::cancel() {
     return fn(this);
 }
 
+void Coroutine::defer(const Callback &cb, void *data, Cleanup discard) {
+    if (!defer_tasks_) {
+        defer_tasks_ = new CallbackManager();
+    }
+    defer_tasks_->prepend(cb, data, discard);
+}
+
+void Coroutine::run_defers() {
+    // A task may discard all tasks and register new ones, so the manager is looked up again on each round.
+    while (defer_tasks_ && !defer_tasks_->empty()) {
+        defer_tasks_->execute();
+    }
+    discard_defers();
+}
+
+void Coroutine::discard_defers() {
+    delete std::exchange(defer_tasks_, nullptr);
+}
+
 void Coroutine::close() {
     SW_ASSERT(current == this);
     state = STATE_END;
+    run_defers();
     if (on_close && task) {
         on_close(task);
     }
@@ -360,6 +380,10 @@ swoole::Coroutine *swoole_coroutine_get(long cid) {
 
 size_t swoole_coroutine_count() {
     return swoole::Coroutine::coroutines.size();
+}
+
+void swoole_coroutine_defer(const swoole::Callback &cb, void *data, swoole::Cleanup discard) {
+    swoole::Coroutine::get_current_safe()->defer(cb, data, discard);
 }
 
 /**

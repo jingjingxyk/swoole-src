@@ -122,7 +122,8 @@ static int ReactorThread_onPacketReceived(Reactor *reactor, Event *event) {
 _do_recvfrom:
 
     ssize_t ret = sock->recvfrom(pkt->data, sw_tg_buffer()->size - sizeof(*pkt), 0, &pkt->socket_addr);
-    if (ret <= 0) {
+    // Unlike a stream EOF, a zero-length datagram is a successfully received packet.
+    if (ret < 0) {
         if (errno == EAGAIN) {
             return SW_OK;
         } else {
@@ -131,9 +132,14 @@ _do_recvfrom:
         }
     }
 
-#ifdef SW_SUPPORT_DTLS
     auto port = static_cast<ListenPort *>(server_sock->object);
+    // Preserve the default of ignoring empty datagrams, while continuing to drain the socket.
+    // Even when enabled, an empty DTLS datagram contains no record and cannot start a session.
+    if (sw_unlikely(ret == 0) && (!serv->enable_empty_packet || port->is_dtls())) {
+        goto _do_recvfrom;
+    }
 
+#ifdef SW_SUPPORT_DTLS
     if (port->is_dtls()) {
         auto *socket = serv->accept_dtls_socket(port, &pkt->socket_addr, pkt->data, ret);
         if (!socket) {
@@ -147,8 +153,16 @@ _do_recvfrom:
 
     if (pkt->socket_type == SW_SOCK_UDP) {
         task.info.fd = *reinterpret_cast<int *>(&pkt->socket_addr.addr.inet_v4.sin_addr);
+    } else if (pkt->socket_type == SW_SOCK_UDP6) {
+        // Hash only the 16-byte address, without formatting into the shared TLS text buffer
+        // or including the sender's port, sockaddr padding and unrelated buffer contents.
+        const auto &addr = pkt->socket_addr.addr.inet_v6.sin6_addr;
+        task.info.fd = swoole_crc32(reinterpret_cast<const char *>(&addr), sizeof(addr));
     } else {
-        task.info.fd = swoole_crc32(pkt->socket_addr.get_addr(), pkt->socket_addr.len);
+        // A Unix sockaddr length includes its header and possibly pathname padding.
+        // Hash only the peer path; unnamed senders use the empty-path CRC32 (zero).
+        const auto &addr = pkt->socket_addr;
+        task.info.fd = swoole_crc32(addr.get_unix_path(), addr.get_unix_path_length());
     }
 
     pkt->length = ret;
@@ -888,9 +902,9 @@ static int ReactorThread_onWrite(Reactor *reactor, Event *ev) {
             ret = socket->handle_sendfile();
         } else {
             ret = socket->handle_send();
-            if (SW_OK == ret) {
-                conn->send_queued_bytes = socket->out_buffer->length();
-            }
+            // A short vectored write can consume complete chunks before returning SW_ERR
+            // for backpressure. Publish that progress even when another writable event is needed.
+            conn->send_queued_bytes = socket->out_buffer->length();
         }
 
         if (ret < 0) {
@@ -907,10 +921,18 @@ static int ReactorThread_onWrite(Reactor *reactor, Event *ev) {
         conn->overflow = 0;
     }
 
-    if (serv->onBufferEmpty && conn->high_watermark) {
-        if (socket->get_out_buffer_length() <= port->buffer_low_watermark) {
-            conn->high_watermark = 0;
-            serv->notify(conn, SW_SERVER_EVENT_BUFFER_EMPTY);
+    if (conn->high_watermark && socket->get_out_buffer_length() <= port->buffer_low_watermark) {
+        // The owner reactor rearms Full even if the application has no Empty callback. Reset before
+        // notification: native callbacks and send-yield wakeups may start a new output cycle here.
+        conn->high_watermark = 0;
+        if (serv->onBufferEmpty) {
+            const auto session_id = conn->session_id;
+            if (sw_unlikely(!serv->notify(conn, SW_SERVER_EVENT_BUFFER_EMPTY))) {
+                swoole_trace_log(SW_TRACE_SERVER, "failed to dispatch BufferEmpty for session#%ld", session_id);
+            }
+            if (conn->session_id != session_id) {
+                return SW_OK;
+            }
         }
     }
 

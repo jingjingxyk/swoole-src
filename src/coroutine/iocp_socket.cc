@@ -317,6 +317,8 @@ bool IocpSocket::poll(EventType _type, double timeout) {
         return false;
     }
 
+    // close() must see this waiter and drain it before releasing or reusing the descriptor.
+    IoBinding binding(this, _type);
     struct pollfd fds[1];
     fds[0].events = translate_events_to_poll(_type);
     fds[0].fd = socket->get_fd();
@@ -327,6 +329,15 @@ bool IocpSocket::poll(EventType _type, double timeout) {
         set_err(rc == 0 ? ETIMEDOUT : errno);
         return false;
     }
+    if (sw_unlikely(fds[0].revents & POLLNVAL)) {
+        set_err(EBADF);
+        return false;
+    }
+    if (sw_unlikely(!(fds[0].revents & (fds[0].events | POLLERR | POLLHUP)))) {
+        set_err(EIO);
+        return false;
+    }
+    set_err(0);
     return true;
 }
 
@@ -612,9 +623,15 @@ ssize_t IocpSocket::ssl_readv(network::IOVector *io_vector) {
 
 ssize_t IocpSocket::ssl_writev(network::IOVector *io_vector) {
     ssize_t retval, total_bytes = 0;
+    char gathered[SW_SSL_BUFFER_SIZE];
 
     do {
-        retval = ssl_send(io_vector->get_iterator()->iov_base, io_vector->get_iterator()->iov_len);
+        const size_t gathered_bytes = io_vector->gather(gathered, sizeof(gathered));
+        if (gathered_bytes > 0) {
+            retval = ssl_send(gathered, gathered_bytes);
+        } else {
+            retval = ssl_send(io_vector->get_iterator()->iov_base, io_vector->get_iterator()->iov_len);
+        }
         total_bytes += retval > 0 ? retval : 0;
         io_vector->update_iterator(retval);
     } while (retval > 0 && io_vector->get_remain_count() > 0);

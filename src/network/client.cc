@@ -536,7 +536,7 @@ static int Client_tcp_connect_sync(Client *cli, const char *host, int port, doub
             auto send_buf = sw_tg_buffer();
             auto target_host = cli->get_http_proxy_host_name();
             const size_t n_write = cli->http_proxy->pack(send_buf, target_host);
-            if (cli->send(send_buf->str, n_write, 0) < 0) {
+            if (n_write == 0 || cli->send(send_buf->str, n_write, 0) < 0) {
                 return SW_ERR;
             }
 
@@ -842,10 +842,12 @@ static ssize_t Client_udp_send(Client *cli, const char *data, size_t len, int fl
 }
 
 static ssize_t Client_udp_recv(Client *cli, char *data, size_t length, int flags) {
+    // Async clients return EAGAIN to the reactor; sync clients retain poll-based waiting and timeout handling,
+    // including when their descriptor is nonblocking.
     if (cli->async) {
-        return cli->socket->recvfrom_sync(data, length, flags, &cli->remote_addr);
-    } else {
         return cli->socket->recvfrom(data, length, flags, &cli->remote_addr);
+    } else {
+        return cli->socket->recvfrom_sync(data, length, flags, &cli->remote_addr);
     }
 }
 
@@ -1006,7 +1008,7 @@ static int Client_onDgramRead(Reactor *reactor, Event *event) {
 
     int n = Client_udp_recv(cli, buffer, sizeof(buffer), 0);
     if (n < 0) {
-        return SW_ERR;
+        return cli->socket->catch_read_error(sw_errno()) == SW_WAIT ? SW_OK : SW_ERR;
     } else {
         cli->onReceive(cli, buffer, n);
     }
@@ -1131,7 +1133,10 @@ static int Client_onWrite(Reactor *reactor, Event *event) {
         if (cli->socks5_proxy && cli->socks5_proxy->state == SW_SOCKS5_STATE_WAIT) {
             const auto len = cli->socks5_proxy->pack_negotiate_request();
             cli->socks5_proxy->state = SW_SOCKS5_STATE_HANDSHAKE;
-            return cli->send(cli->socks5_proxy->buf, len, 0);
+            if (cli->send(cli->socks5_proxy->buf, len, 0) < 0) {
+                goto _connect_fail;
+            }
+            return SW_OK;
         }
         // http proxy
         if (cli->http_proxy && cli->http_proxy->state == SW_HTTP_PROXY_STATE_WAIT) {
@@ -1139,7 +1144,10 @@ static int Client_onWrite(Reactor *reactor, Event *event) {
             auto host_name = cli->get_http_proxy_host_name();
             size_t n = cli->http_proxy->pack(proxy_buf, host_name);
             swoole_trace_log(SW_TRACE_HTTP_CLIENT, "proxy request: <<EOF\n%.*sEOF", (int) n, proxy_buf->str);
-            return cli->send(proxy_buf->str, n, 0);
+            if (n == 0 || cli->send(proxy_buf->str, n, 0) < 0) {
+                goto _connect_fail;
+            }
+            return SW_OK;
         }
         if (cli->open_ssl) {
             if (cli->ssl_handshake() < 0) {
@@ -1154,8 +1162,11 @@ static int Client_onWrite(Reactor *reactor, Event *event) {
         execute_onConnect(cli);
     } else {
     _connect_fail:
+        // A proxy is not connected at the application level until its handshake finishes.
+        // Suppress onClose, cancel the connect timer and remove events before reporting onError.
         cli->active = false;
         cli->close();
+        cli->onerror_called = true;
         cli->onError(cli);
     }
 

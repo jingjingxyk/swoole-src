@@ -658,7 +658,9 @@ void php_swoole_server_minit(int module_number) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_IDLE_WORKER", Server::DISPATCH_IDLE_WORKER);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_IPMOD", Server::DISPATCH_IPMOD);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_UIDMOD", Server::DISPATCH_UIDMOD);
-    SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_USERFUNC", Server::DISPATCH_USERFUNC);
+    // Preserve the legacy PHP constant until the next minor release to avoid a BC break.
+    // Custom dispatch is configured independently of dispatch_mode; there is no dedicated C++ mode.
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_USERFUNC", 6);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_STREAM", SWOOLE_DISPATCH_STREAM);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_CO_CONN_LB", Server::DISPATCH_CO_CONN_LB);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_DISPATCH_CO_REQ_LB", Server::DISPATCH_CO_REQ_LB);
@@ -2277,6 +2279,14 @@ static PHP_METHOD(swoole_server, set) try {
         RETURN_THROWS();
     }
 
+    // Reject an invalid task directory before applying any other Server options.
+    if (php_swoole_array_get_value(vht, "task_tmpdir", ztmp)) {
+        auto str_v = zend::setting::get_string(ztmp);
+        if (!swoole_set_task_tmpdir(str_v.to_std_string())) {
+            RETURN_FALSE;
+        }
+    }
+
     php_swoole_set_global_option(vht);
     if (UNEXPECTED(EG(exception))) {
         RETURN_THROWS();
@@ -2419,13 +2429,6 @@ static PHP_METHOD(swoole_server, set) try {
     if (php_swoole_array_get_value(vht, "task_ipc_mode", ztmp)) {
         zend_long v = zend::setting::get_long(ztmp);
         serv->task_ipc_mode = SW_MAX(0, SW_MIN(v, UINT8_MAX));
-    }
-    /**
-     * Temporary file directory for task_worker
-     */
-    if (php_swoole_array_get_value(vht, "task_tmpdir", ztmp)) {
-        auto str_v = zend::setting::get_string(ztmp);
-        swoole_set_task_tmpdir(str_v.to_std_string());
     }
     // task_max_request
     if (php_swoole_array_get_value(vht, "task_max_request", ztmp)) {

@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #define DOUBLE_TO_TIMESPEC(seconds, ts)                                                                                \
     do {                                                                                                               \
@@ -370,14 +371,11 @@ void Iouring::submit(bool immediately) {
          */
         int ret = io_uring_submit(&ring);
         if (ret < 0) {
-            /**
-             * Returned EAGAIN error, ignoring this error, will retry on the next submit.
-             */
-            if (-ret == EAGAIN) {
+            // EBUSY can require consuming CQEs before the kernel accepts more submissions.
+            // Leave SQEs queued and return to the reactor: it drains completions and retries
+            // submission in its end callback. Sleeping/retrying here would prevent that progress.
+            if (-ret == EAGAIN || -ret == EBUSY) {
                 return;
-            } else if (-ret == EBUSY) {
-                sw_usleep(10000);
-                continue;
             } else if (-ret == EINTR) {
                 continue;
             } else {
@@ -911,9 +909,18 @@ int Iouring::fstat(int fd, struct stat *statbuf) {
 }
 
 int Iouring::stat(const char *path, struct stat *statbuf) {
+    return stat_impl(path, statbuf, 0);
+}
+
+int Iouring::lstat(const char *path, struct stat *statbuf) {
+    return stat_impl(path, statbuf, AT_SYMLINK_NOFOLLOW);
+}
+
+int Iouring::stat_impl(const char *path, struct stat *statbuf, int flags) {
     struct statx statxbuf;
     INIT_EVENT(IORING_OP_FSTAT);
-    io_uring_prep_statx(&event.data, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &statxbuf);
+    // stat() follows the final symlink; only lstat() requests metadata for the link itself.
+    io_uring_prep_statx(&event.data, AT_FDCWD, path, flags, STATX_BASIC_STATS | STATX_BTIME, &statxbuf);
 
     auto retval = execute(&event);
     if (retval == 0) {
@@ -946,17 +953,31 @@ pid_t Iouring::waitpid(pid_t _pid, int *stat_loc, int options, double timeout) {
         return ::sw_waitpid(_pid, stat_loc, options);
     }
 
+    // waitid() accepts flags such as WNOWAIT that waitpid() must reject.
+    constexpr unsigned int allowed_options = WUNTRACED | WCONTINUED | __WNOTHREAD | __WCLONE | __WALL;
+    if (sw_unlikely(static_cast<unsigned int>(options) & ~allowed_options)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (sw_unlikely(_pid == std::numeric_limits<pid_t>::min())) {
+        errno = ESRCH;
+        return -1;
+    }
+
     INIT_EVENT(IORING_OP_WAITID);
     siginfo_t info{};
-    idtype_t idtype = _pid > 0 ? P_PID : P_ALL;
-    id_t id = _pid > 0 ? _pid : 0;
-    options = options == 0 ? WEXITED : options;
-    io_uring_prep_waitid(&event.data, idtype, id, &info, options, 0);
+    // PID 0 selects the caller's process group; PID < -1 selects the given group.
+    const idtype_t idtype = _pid > 0 ? P_PID : (_pid == -1 ? P_ALL : P_PGID);
+    const id_t id = _pid > 0 ? _pid : (_pid < -1 ? -_pid : 0);
+    // waitpid() always reports termination, including when stop/continue reporting is requested.
+    io_uring_prep_waitid(&event.data, idtype, id, &info, options | WEXITED, 0);
 
     event.set_timeout(timeout);
     int rc = static_cast<int>(execute(&event));
     if (rc != -1) {
-        *stat_loc = siginfo_to_status(&info);
+        if (stat_loc) {
+            *stat_loc = siginfo_to_status(&info);
+        }
         return info.si_pid;
     }
     return rc;

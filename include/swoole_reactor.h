@@ -53,16 +53,14 @@ class ReactorImpl {
 
 class CallbackManager {
   public:
-    using Cleanup = void (*)(void *);
-
     class Task {
         Callback callback_;
         void *data_;
         Cleanup discard_;
 
       public:
-        Task(const Callback &callback, void *data, Cleanup discard)
-            : callback_(callback), data_(data), discard_(discard) {}
+        Task(Callback &&callback, void *data, Cleanup discard)
+            : callback_(std::move(callback)), data_(data), discard_(discard) {}
         Task(Task &&other) noexcept
             : callback_(std::move(other.callback_)),
               data_(std::exchange(other.data_, nullptr)),
@@ -86,11 +84,11 @@ class CallbackManager {
     CallbackManager(const CallbackManager &) = delete;
     CallbackManager &operator=(const CallbackManager &) = delete;
 
-    void append(const Callback &fn, void *private_data, Cleanup discard = nullptr) {
-        list_.emplace_back(fn, private_data, discard);
+    void append(Callback fn, void *private_data, Cleanup discard = nullptr) {
+        list_.emplace_back(std::move(fn), private_data, discard);
     }
-    void prepend(const Callback &fn, void *private_data) {
-        list_.emplace_front(fn, private_data, nullptr);
+    void prepend(Callback fn, void *private_data, Cleanup discard = nullptr) {
+        list_.emplace_front(std::move(fn), private_data, discard);
     }
     void prepend(CallbackManager &callbacks) {
         list_.splice(list_.begin(), callbacks.list_);
@@ -101,16 +99,43 @@ class CallbackManager {
     void remove(const TaskList::iterator iter) {
         list_.erase(iter);
     }
+    // Tasks run in list order, including those added by the callbacks. A callback may destroy this manager,
+    // then the remaining tasks are dropped and nothing of it is accessed afterwards.
     void execute() {
+        struct Guard {
+            CallbackManager *self;
+            bool *outer;
+            bool destroyed = false;
+            ~Guard() {
+                if (!destroyed) {
+                    // also on exceptions, the flag must not dangle
+                    self->destroyed_ = outer;
+                } else if (outer) {
+                    // let an enclosing execute() of this manager know as well
+                    *outer = true;
+                }
+            }
+        } guard{this, destroyed_};
+        destroyed_ = &guard.destroyed;
         while (!list_.empty()) {
-            auto task = std::move(list_.front());
-            list_.pop_front();
-            task.execute();
+            // relink the node instead of moving the task, no allocation or std::function move
+            TaskList running;
+            running.splice(running.begin(), list_, list_.begin());
+            running.front().execute();
+            if (guard.destroyed) {
+                return;
+            }
+        }
+    }
+    ~CallbackManager() {
+        if (destroyed_) {
+            *destroyed_ = true;
         }
     }
 
   protected:
     TaskList list_;
+    bool *destroyed_ = nullptr;
 };
 
 class Reactor {
@@ -124,6 +149,8 @@ class Reactor {
     };
 
     enum EndCallback {
+        // Collect the rest of an IOCP completion batch before timers or deferred consumers inspect readiness.
+        PRIORITY_IOCP_COMPLETION = -1,
         PRIORITY_TIMER = 0,
         PRIORITY_DEFER_TASK,
         PRIORITY_IDLE_TASK,
@@ -248,7 +275,7 @@ class Reactor {
     bool if_exit();
     void defer(const Callback &cb, void *data = nullptr);
     // On successful enqueue, discard owns data if the task is dropped before execution; it must not throw.
-    void defer(const Callback &cb, void *data, CallbackManager::Cleanup discard);
+    void defer(const Callback &cb, void *data, Cleanup discard);
     void set_end_callback(EndCallback _id, const std::function<void(Reactor *)> &fn);
     void erase_end_callback(EndCallback _id);
     void set_exit_condition(ExitCondition _id, const std::function<bool(Reactor *, size_t &)> &fn);
@@ -396,7 +423,17 @@ class Reactor {
     }
 
     int trigger_close_event(Event *event) {
-        return get_handler(event->socket->fd_type, SW_EVENT_ERROR)(this, event);
+        // Do not use get_error_handler(): its fallback to the write handler would re-enter the failing writer.
+        auto handler = get_handler(event->socket->fd_type, SW_EVENT_ERROR);
+        if (sw_likely(handler)) {
+            return handler(this, event);
+        }
+        // Nobody registered a way to release this fd type. Stop watching the failed socket, so that it is not
+        // polled again, and leave its ownership to the creator.
+        if (!event->socket->removed) {
+            del(event->socket);
+        }
+        return SW_ERR;
     }
 
     void set_wait_exit(const bool enable) {

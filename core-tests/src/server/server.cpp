@@ -488,7 +488,8 @@ TEST(server, schedule_4) {
         counter[worker_id]++;
     }
 
-    SendData sdata;
+    SendData sdata{};
+    sdata.info.type = SW_SERVER_EVENT_RECV_DGRAM;
     auto pkt = reinterpret_cast<DgramPacket *>(sw_tg_buffer()->str);
     pkt->socket_addr.assign(SW_SOCK_UDP, "192.168.1.103", 29321, false);
     sdata.data = (char *) pkt;
@@ -496,9 +497,9 @@ TEST(server, schedule_4) {
     counter[worker_id]++;
 
     ASSERT_EQ(counter[0], 0);
-    ASSERT_EQ(counter[1], schedule_count + 1);
-    ASSERT_EQ(counter[2], 0);
-    ASSERT_EQ(counter[3], schedule_count);
+    ASSERT_EQ(counter[1], schedule_count);
+    ASSERT_EQ(counter[2], schedule_count);
+    ASSERT_EQ(counter[3], 1);
 }
 
 TEST(server, schedule_5) {
@@ -4925,6 +4926,11 @@ static void test_kill_worker(Server::Mode mode, const Options &options) {
     Mutex lock(true);
     lock.lock();
 
+    Pipe worker_started(true);
+    ASSERT_TRUE(worker_started.ready());
+    ASSERT_TRUE(worker_started.get_socket(true)->set_nonblock());
+    worker_started.set_timeout(5);
+
     ListenPort *port = serv.add_port(SW_SOCK_TCP, TEST_HOST, 0);
     ASSERT_TRUE(port);
 
@@ -4950,8 +4956,10 @@ static void test_kill_worker(Server::Mode mode, const Options &options) {
 
     serv.onClose = [counter](Server *serv, DataHead *ev) { sw_atomic_fetch_add(&counter[2], 1); };
 
-    serv.onWorkerStart = [counter, &options](Server *serv, Worker *worker) {
+    serv.onWorkerStart = [counter, &options, &worker_started](Server *serv, Worker *worker) {
         auto c = sw_atomic_fetch_add(&counter[1], 1);
+        const uint64_t ready = 1;
+        EXPECT_EQ(worker_started.write(&ready, sizeof(ready)), sizeof(ready));
         DEBUG() << "worker#" << worker->id << " start \n";
         if (options.worker_exit_callback) {
             test_timer = swoole_timer_tick(5000, [counter](TIMER_PARAMS) {});
@@ -4984,10 +4992,17 @@ static void test_kill_worker(Server::Mode mode, const Options &options) {
 
     std::thread t([&]() {
         swoole_signal_block_all();
+        ON_SCOPE_EXIT {
+            serv.shutdown();
+        };
 
         lock.lock();
 
-        usleep(50000);
+        // onStart does not guarantee that workers (or the shutdown-event replacement) have started.
+        uint64_t ready;
+        for (int i = 0; i < (options.test_shutdown_event ? 3 : 2); ++i) {
+            ASSERT_EQ(worker_started.read(&ready, sizeof(ready)), sizeof(ready));
+        }
 
         network::SyncClient c(SW_SOCK_TCP);
         EXPECT_TRUE(c.connect(TEST_HOST, port->port));
@@ -5005,9 +5020,8 @@ static void test_kill_worker(Server::Mode mode, const Options &options) {
 
         sw_atomic_fetch_add(&counter[3], 1);
 
-        usleep(50000);
-
-        serv.shutdown();
+        // EOF can precede manager reaping and respawning the stopped worker.
+        ASSERT_EQ(worker_started.read(&ready, sizeof(ready)), sizeof(ready));
     });
 
     ASSERT_EQ(serv.start(), SW_OK);
@@ -5083,6 +5097,11 @@ static void test_kill_self(Server::Mode mode) {
     swoole::Mutex lock(true);
     lock.lock();
 
+    Pipe worker_started(true);
+    ASSERT_TRUE(worker_started.ready());
+    ASSERT_TRUE(worker_started.get_socket(true)->set_nonblock());
+    worker_started.set_timeout(5);
+
     ListenPort *port = serv.add_port(SW_SOCK_TCP, TEST_HOST, 0);
     ASSERT_TRUE(port);
 
@@ -5104,7 +5123,11 @@ static void test_kill_self(Server::Mode mode) {
 
     serv.onClose = [counter](Server *serv, DataHead *ev) { sw_atomic_fetch_add(&counter[2], 1); };
 
-    serv.onWorkerStart = [counter](Server *_serv, Worker *worker) { sw_atomic_fetch_add(&counter[1], 1); };
+    serv.onWorkerStart = [counter, &worker_started](Server *_serv, Worker *worker) {
+        sw_atomic_fetch_add(&counter[1], 1);
+        const uint64_t ready = 1;
+        EXPECT_EQ(worker_started.write(&ready, sizeof(ready)), sizeof(ready));
+    };
 
     serv.onStart = [&lock](Server *_serv) {
         if (!sw_worker()) {
@@ -5115,10 +5138,16 @@ static void test_kill_self(Server::Mode mode) {
 
     std::thread t([&]() {
         swoole_signal_block_all();
+        ON_SCOPE_EXIT {
+            serv.shutdown();
+        };
 
         lock.lock();
 
-        usleep(50000);
+        uint64_t ready;
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_EQ(worker_started.read(&ready, sizeof(ready)), sizeof(ready));
+        }
 
         network::SyncClient c(SW_SOCK_TCP);
         EXPECT_TRUE(c.connect(TEST_HOST, port->port));
@@ -5136,9 +5165,7 @@ static void test_kill_self(Server::Mode mode) {
 
         sw_atomic_fetch_add(&counter[3], 1);
 
-        usleep(50000);
-
-        serv.shutdown();
+        ASSERT_EQ(worker_started.read(&ready, sizeof(ready)), sizeof(ready));
     });
 
     ASSERT_EQ(serv.start(), SW_OK);

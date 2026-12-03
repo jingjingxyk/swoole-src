@@ -565,6 +565,7 @@ pid_t ProcessPool::spawn(Worker *worker) {
         exit(ret_code);
     } else {
         worker->pid = pid;
+        worker->start_time = ::time(nullptr);
         // insert new process
         map_->emplace(std::make_pair(pid, worker));
     }
@@ -638,6 +639,8 @@ int ProcessPool::run_with_task_protocol(ProcessPool *pool, Worker *worker) {
                     goto _end;
                 }
             }
+            // The worker serves one connection at a time, a silent client must not hold it forever.
+            conn->set_timeout(SW_PROCESS_POOL_STREAM_RECV_TIMEOUT, SW_TIMEOUT_READ);
             n = Stream::recv_sync(conn, &out.buf, sizeof(out.buf));
             if (n <= 0) {
                 conn->free();
@@ -692,7 +695,7 @@ int ProcessPool::recv_packet(Reactor *reactor, Event *event) {
     if (sw_unlikely(n < 0)) {
         if (errno != EINTR && errno != EAGAIN) {
             swoole_sys_warning("failed to read(%d) pipe", event->fd);
-            return SW_ERR;
+            return on_pipe_error(reactor, event);
         }
         return SW_OK;
     }
@@ -704,9 +707,37 @@ int ProcessPool::recv_packet(Reactor *reactor, Event *event) {
     return SW_OK;
 }
 
+/**
+ * The pipe is the only channel between this worker and the master. Once it is broken the worker can never receive
+ * a message again, so stop watching it and leave, so that the master starts a replacement.
+ */
+int ProcessPool::on_pipe_error(Reactor *reactor, Event *event) {
+    auto *pool = static_cast<ProcessPool *>(reactor->ptr);
+    if (!event->socket->removed) {
+        reactor->del(event->socket);
+    }
+    auto *worker = sw_worker();
+    if (sw_unlikely(!worker || !pool->is_worker_running(worker))) {
+        return SW_OK;
+    }
+    swoole_error_log(SW_LOG_WARNING,
+                     SW_ERROR_SERVER_WORKER_ABNORMAL_PIPE_DATA,
+                     "[Worker#%d] the pipe#%d to the master is broken, the worker will exit",
+                     worker->id,
+                     event->fd);
+    pool->stop(worker);
+    if (reactor->if_exit()) {
+        reactor->running = false;
+    }
+    return SW_OK;
+}
+
 int ProcessPool::recv_message(Reactor *reactor, Event *event) {
     auto *pool = static_cast<ProcessPool *>(reactor->ptr);
-    if (pool->message_bus->read(event->socket) <= 0) {
+    const auto rv = pool->message_bus->read(event->socket);
+    if (sw_unlikely(rv < 0)) {
+        return on_pipe_error(reactor, event);
+    } else if (rv == 0) {
         return SW_OK;
     }
     auto pipe_buffer = pool->message_bus->get_buffer();
@@ -732,6 +763,7 @@ int ProcessPool::run_async(ProcessPool *pool, Worker *worker) {
             }
             swoole_event_set_handler(SW_FD_PIPE, SW_EVENT_READ, recv_packet);
         }
+        swoole_event_set_handler(SW_FD_PIPE, SW_EVENT_ERROR, on_pipe_error);
     }
     return swoole_event_wait();
 }
@@ -1038,6 +1070,15 @@ int ProcessPool::wait() {
                         if (onWorkerError) {
                             onWorkerError(this, exit_worker, exit_status);
                         }
+                    }
+
+                    // A worker that keeps failing right after its start would otherwise be forked in a tight loop.
+                    // The sleep is cut short by a signal, which is then dispatched by the next iteration.
+                    const bool failed = !exit_status.is_normal_exit() || exit_status.get_code() != 0;
+                    const bool crashed_at_start = failed && ::time(nullptr) - exit_worker->start_time < 1;
+                    if (crashed_at_start && running) {
+                        sleep(1);
+                        swoole_signal_dispatch();
                     }
 
                     // onWorkerError may have requested termination; never fork a replacement then.

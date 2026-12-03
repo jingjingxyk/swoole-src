@@ -158,8 +158,8 @@ void swoole_init() {
     if (sw_getrlimit(RLIMIT_NOFILE, &rlmt) < 0) {
         swoole_sys_warning("getrlimit() failed");
     } else {
-        SwooleG.max_sockets = SW_MAX((uint32_t) rlmt.rlim_cur, SW_MAX_SOCKETS_DEFAULT);
-        SwooleG.max_sockets = SW_MIN((uint32_t) rlmt.rlim_cur, SW_SESSION_LIST_SIZE);
+        // rlim_cur may be RLIM_INFINITY or exceed 32 bits, so compare as 64-bit before narrowing.
+        SwooleG.max_sockets = static_cast<uint32_t>(SW_MIN(static_cast<uint64_t>(rlmt.rlim_cur), SW_SESSION_LIST_SIZE));
     }
 
 #ifdef _WIN32
@@ -267,6 +267,11 @@ SW_API void swoole_set_print_backtrace_on_error(bool enable) {
 bool swoole_set_task_tmpdir(const std::string &dir) {
     std::unique_lock<std::mutex> _lock(sw_thread_lock);
 
+    if (dir.find('\0') != std::string::npos) {
+        swoole_warning("task tmp_dir must not contain null bytes");
+        return false;
+    }
+
 #ifdef _WIN32
     // On Windows, an absolute path can be:
     // 1. Drive letter path: "C:\..." or "C:/..."
@@ -288,22 +293,35 @@ bool swoole_set_task_tmpdir(const std::string &dir) {
     }
 #endif
 
-    if (sw_access(dir.c_str(), R_OK) < 0 && !swoole_mkdir_recursive(dir)) {
-        swoole_warning("create task tmp dir('%s') failed", dir.c_str());
-        return false;
-    }
-
 #ifdef _WIN32
-    SwooleG.task_tmpfile = dir + "\\" SW_TASK_TMP_FILE;
+    std::string tmpfile = dir + "\\" SW_TASK_TMP_FILE;
 #else
-    SwooleG.task_tmpfile = dir + "/" SW_TASK_TMP_FILE;
+    std::string tmpfile = dir + "/" SW_TASK_TMP_FILE;
 #endif
 
-    if (SwooleG.task_tmpfile.length() >= SW_TASK_TMP_PATH_SIZE) {
+    // Validate the complete template before filesystem side effects or publishing global state.
+    if (tmpfile.length() >= SW_TASK_TMP_PATH_SIZE) {
         swoole_warning("task tmp_dir is too large, the max size is '%d'", SW_TASK_TMP_PATH_SIZE - 1);
         return false;
     }
 
+    struct stat info;
+    if (stat(dir.c_str(), &info) < 0) {
+        if (errno != ENOENT || !swoole_mkdir_recursive(dir) || stat(dir.c_str(), &info) < 0) {
+            swoole_warning("create task tmp dir('%s') failed", dir.c_str());
+            return false;
+        }
+    }
+    if (!S_ISDIR(info.st_mode)) {
+        swoole_warning("task tmp dir('%s') is not a directory", dir.c_str());
+        return false;
+    }
+    if (sw_access(dir.c_str(), W_OK | X_OK) < 0) {
+        swoole_warning("task tmp dir('%s') is not writable or searchable", dir.c_str());
+        return false;
+    }
+
+    SwooleG.task_tmpfile = std::move(tmpfile);
     return true;
 }
 
@@ -319,7 +337,20 @@ pid_t swoole_fork_exec(const std::function<void(void)> &fn) {
     case -1:
         return -1;
     case 0:
-        fn();
+        try {
+            fn();
+        } catch (const swoole::ProcessExitException &) {
+            // A worker inherits the manager's wrapper after fork. Preserve the binding's
+            // controlled unwind so its outer VM entry point can finish shutdown.
+            throw;
+        } catch (const std::exception &e) {
+            // Never let the child unwind into the parent's code path.
+            swoole_warning("uncaught exception in the forked child: %s", e.what());
+            _exit(1);
+        } catch (...) {
+            swoole_warning("uncaught exception in the forked child");
+            _exit(1);
+        }
         // Run bindings' loop-return handling before the native fallback; exit() itself stays VM-agnostic.
         swoole_call_hook(SW_GLOBAL_HOOK_BEFORE_CHILD_PROCESS_EXIT, nullptr);
         exit(0);
@@ -352,6 +383,8 @@ pid_t swoole_fork(int flags) {
         }
         if (pid < 0) {
             swoole_sys_warning("fork() failed");
+            // Deferred signal handlers may reap exited children and release the resources fork() needs.
+            swoole_signal_dispatch();
             sleep(1);
         } else {
             break;
@@ -465,6 +498,12 @@ void swoole_dump_hex(const uchar *data, size_t outlen) {
 /**
  * Recursive directory creation
  */
+// Another process may create the directory between the access() check and mkdir().
+static bool is_directory(const char *path) {
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
 bool swoole_mkdir_recursive(const std::string &dir) {
     char tmp[PATH_MAX];
     size_t len = dir.length();
@@ -508,9 +547,9 @@ bool swoole_mkdir_recursive(const std::string &dir) {
             tmp[i] = 0;
             if (sw_access(tmp, R_OK) != 0) {
 #ifdef _WIN32
-                if (mkdir(tmp) == -1) {
+                if (mkdir(tmp) == -1 && !(errno == EEXIST && is_directory(tmp))) {
 #else
-                if (mkdir(tmp, 0755) == -1) {
+                if (mkdir(tmp, 0755) == -1 && !(errno == EEXIST && is_directory(tmp))) {
 #endif
                     swoole_sys_warning("mkdir('%s') failed", tmp);
                     return false;
@@ -602,32 +641,21 @@ ulong_t swoole_hex2dec(const char *hex, size_t *parsed_bytes) {
 #endif
 
 int swoole_system_random(int min, int max) {
-    static int dev_random_fd = -1;
-    unsigned random_value;
-    unsigned range = max - min + 1;
-
     assert(max > min);
 
-    if (dev_random_fd == -1) {
-        dev_random_fd = open("/dev/urandom", O_RDONLY);
-        if (dev_random_fd < 0) {
-            return swoole_rand(min, max);
-        }
-    }
-
-    auto next_random_byte = (char *) &random_value;
-    constexpr int bytes_to_read = sizeof(random_value);
-
+    // 64-bit arithmetic: the range of (INT_MIN, INT_MAX) does not fit in 32 bits.
+    const uint64_t range = (uint64_t) ((int64_t) max - (int64_t) min) + 1;
     // rejection sampling to avoid modulo bias
-    unsigned limit = UINT_MAX - UINT_MAX % range;
+    const uint64_t limit = UINT64_MAX - UINT64_MAX % range;
+    uint64_t random_value;
     do {
-        if (read(dev_random_fd, next_random_byte, bytes_to_read) < bytes_to_read) {
-            swoole_sys_warning("read() from /dev/urandom failed");
-            return SW_ERR;
+        if (swoole_random_bytes((char *) &random_value, sizeof(random_value)) != sizeof(random_value)) {
+            swoole_sys_warning("getrandom() failed, fall back to the pseudo random generator");
+            return swoole_rand(min, max);
         }
     } while (random_value >= limit);
 
-    return min + (random_value % range);
+    return (int) (min + (int64_t) (random_value % range));
 }
 
 void swoole_redirect_stdout(int new_fd) {

@@ -110,6 +110,11 @@ bool UringSocket::wait_for_pending_io() {
         return Socket::wait_for_pending_io();
     }
     while (has_bound()) {
+        // The ring is destroyed with the event loop; no completion can arrive for the bound coroutine anymore.
+        if (!SwooleTG.iouring) {
+            set_err(SW_ERROR_CO_CANNOT_CANCEL);
+            return false;
+        }
         if (SwooleTG.iouring->wait_for_completion() < 0) {
             set_err(errno);
             return false;
@@ -578,6 +583,21 @@ bool UringSocket::ssl_bio_perform(int rc, const char *fn) {
     }
 }
 
+void UringSocket::ssl_close() const {
+    // The alert produced by SSL_shutdown() only lands in the memory BIO, push it out before the SSL object is freed.
+    // This is best effort: if the peer cannot take it right now, the close_notify is dropped.
+    if (wbio && socket->ssl_shutdown()) {
+        char ciphertext[SW_BUFFER_SIZE_STD];
+        int nread;
+        while ((nread = BIO_read(wbio, ciphertext, sizeof(ciphertext))) > 0) {
+            if (::send(sock_fd, ciphertext, nread, MSG_DONTWAIT | MSG_NOSIGNAL) != nread) {
+                break;
+            }
+        }
+    }
+    Socket::ssl_close();
+}
+
 bool UringSocket::ssl_handshake() {
     if (!ssl_prepare_handshake()) {
         return false;
@@ -628,9 +648,15 @@ ssize_t UringSocket::ssl_readv(network::IOVector *io_vector) {
 
 ssize_t UringSocket::ssl_writev(network::IOVector *io_vector) {
     ssize_t retval, total_bytes = 0;
+    char gathered[SW_SSL_BUFFER_SIZE];
 
     do {
-        retval = ssl_send(io_vector->get_iterator()->iov_base, io_vector->get_iterator()->iov_len);
+        const size_t gathered_bytes = io_vector->gather(gathered, sizeof(gathered));
+        if (gathered_bytes > 0) {
+            retval = ssl_send(gathered, gathered_bytes);
+        } else {
+            retval = ssl_send(io_vector->get_iterator()->iov_base, io_vector->get_iterator()->iov_len);
+        }
         check_return_value(retval);
         total_bytes += retval > 0 ? retval : 0;
         io_vector->update_iterator(retval);

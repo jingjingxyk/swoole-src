@@ -319,7 +319,6 @@ PHPContext *PHPCoroutine::create_context(const Args *args) {
 
     ctx->co = Coroutine::get_current();
     ctx->co->set_task((void *) ctx);
-    ctx->defer_tasks = nullptr;
     ctx->pcid = ctx->co->get_origin_cid();
     ctx->timer_limit = nullptr;
     ctx->context = nullptr;
@@ -328,7 +327,6 @@ PHPContext *PHPCoroutine::create_context(const Args *args) {
     ctx->on_close = nullptr;
     ctx->enable_scheduler = true;
     ctx->callback_running = false;
-    ctx->http2_header_send_pending = false;
 
     if (UNEXPECTED(SWOOLE_G(enable_fiber_mock))) {
         fiber_context_init(ctx);
@@ -623,18 +621,26 @@ inline void PHPCoroutine::restore_og(PHPContext *ctx) {
 }
 
 void PHPCoroutine::save_bg(PHPContext *ctx) {
+    // restore_bg() consumes the saved state, so an active context has empty serializer slots.
+    // Move only live state out of PHP globals; a newly created coroutine must not inherit it.
+    // Keep the common path (no serialization in progress) free of copies and stores.
     if (BG(serialize_lock)) {
         ctx->serialize_lock = BG(serialize_lock);
+        BG(serialize_lock) = 0;
     }
     if (BG(serialize).data) {
         memcpy(&ctx->serialize, &BG(serialize), sizeof(BG(serialize)));
+        BG(serialize) = {};
     }
     if (BG(unserialize).data) {
         memcpy(&ctx->unserialize, &BG(unserialize), sizeof(BG(unserialize)));
+        BG(unserialize) = {};
     }
 }
 
 void PHPCoroutine::restore_bg(PHPContext *ctx) {
+    // The outgoing coroutine has already cleared its globals in save_bg(), or completed serialization
+    // before exiting. Restore only live state and leave the suspended context's slots empty again.
     if (ctx->serialize_lock) {
         BG(serialize_lock) = ctx->serialize_lock;
         ctx->serialize_lock = 0;
@@ -738,16 +744,8 @@ void PHPCoroutine::destroy_context(PHPContext *ctx) {
         SG(request_info).no_headers = no_headers;
     }
 
-    if (ctx->defer_tasks) {
-        while (!ctx->defer_tasks->empty()) {
-            zend::Function *defer_fci = ctx->defer_tasks->top();
-            ctx->defer_tasks->pop();
-            sw_zend_fci_cache_discard(&defer_fci->fci_cache);
-            efree(defer_fci);
-        }
-        delete ctx->defer_tasks;
-        ctx->defer_tasks = nullptr;
-    }
+    // Defer tasks left unexecuted (e.g. after UnwindExit) are released without invoking them.
+    ctx->co->discard_defers();
 
     /*
      * Object destruction may yield and allow the origin coroutine to exit.
@@ -848,31 +846,8 @@ void PHPCoroutine::main_func(void *_args) {
 
         // Ordinary exceptions still run defers. UnwindExit must not execute more PHP callbacks;
         // destroy_context() releases any remaining defer closures without invoking them.
-        if (ctx->defer_tasks && !UNEXPECTED(EG(exception) && zend_is_unwind_exit(EG(exception)))) {
-            std::stack<zend::Function *> *tasks = ctx->defer_tasks;
-            while (!tasks->empty()) {
-                zend::Function *defer_fci = tasks->top();
-                tasks->pop();
-                if (Z_TYPE_P(&ctx->return_value) != IS_UNDEF) {
-                    defer_fci->fci.param_count = 1;
-                    defer_fci->fci.params = &ctx->return_value;
-                }
-                if (UNEXPECTED(sw_zend_call_function_anyway(&defer_fci->fci, &defer_fci->fci_cache) != SUCCESS)) {
-                    php_swoole_fatal_error(E_WARNING, "defer callback handler error");
-                }
-                if (EG(exception)) {
-                    if (UNEXPECTED(zend_is_unwind_exit(EG(exception)))) {
-                        sw_zend_exception_error(EG(exception), E_ERROR);
-                        // This task has already been popped; destroy_context() only owns the rest.
-                        sw_zend_fci_cache_discard(&defer_fci->fci_cache);
-                        efree(defer_fci);
-                        break;
-                    }
-                    zend_bailout();
-                }
-                sw_zend_fci_cache_discard(&defer_fci->fci_cache);
-                efree(defer_fci);
-            }
+        if (!UNEXPECTED(EG(exception) && zend_is_unwind_exit(EG(exception)))) {
+            ctx->co->run_defers();
         }
     }
     zend_catch {
@@ -923,12 +898,28 @@ long PHPCoroutine::create(zend_fcall_info_cache *fci_cache, uint32_t argc, zval 
     return Coroutine::create(main_func, (void *) &_args);
 }
 
-void PHPCoroutine::defer(zend::Function *fci) {
-    PHPContext *ctx = get_context();
-    if (ctx->defer_tasks == nullptr) {
-        ctx->defer_tasks = new std::stack<zend::Function *>;
+static void coroutine_defer_callback(void *data) {
+    // The task owns the callable once it starts, so it is released even if zend_bailout() is not reached.
+    std::unique_ptr<zend::Callable> cb(static_cast<zend::Callable *>(data));
+    PHPContext *ctx = PHPCoroutine::get_context();
+    bool has_retval = Z_TYPE(ctx->return_value) != IS_UNDEF;
+    if (UNEXPECTED(!cb->call(has_retval ? 1 : 0, has_retval ? &ctx->return_value : nullptr, nullptr))) {
+        php_swoole_fatal_error(E_WARNING, "defer callback handler error");
     }
-    ctx->defer_tasks->push(fci);
+    if (EG(exception)) {
+        if (UNEXPECTED(zend_is_unwind_exit(EG(exception)))) {
+            sw_zend_exception_error(EG(exception), E_ERROR);
+            ctx->co->discard_defers();
+            return;
+        }
+        // zend_bailout() does not return
+        cb.reset();
+        zend_bailout();
+    }
+}
+
+void PHPCoroutine::defer(zend::Callable *fn) {
+    swoole_coroutine_defer(coroutine_defer_callback, fn, sw_callable_free);
 }
 
 void PHPCoroutine::fiber_context_init(PHPContext *ctx) {
@@ -1194,11 +1185,11 @@ PHP_FUNCTION(swoole_coroutine_defer) {
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
     Coroutine::get_current_safe();
-    auto *defer_fci = static_cast<zend::Function *>(emalloc(sizeof(zend::Function)));
-    defer_fci->fci = fci;
-    defer_fci->fci_cache = fci_cache;
-    sw_zend_fci_cache_persist(&defer_fci->fci_cache);
-    PHPCoroutine::defer(defer_fci);
+    auto fn = sw_callable_create(&fci.function_name);
+    if (!fn) {
+        RETURN_FALSE;
+    }
+    PHPCoroutine::defer(fn);
 }
 
 static PHP_METHOD(swoole_coroutine, stats) {

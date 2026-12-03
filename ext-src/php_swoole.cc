@@ -1488,24 +1488,9 @@ PHP_RINIT_FUNCTION(swoole) {
         && !(CG(compiler_options) & ZEND_COMPILE_PRELOAD)
 #endif
     ) {
-        // https://github.com/swoole/swoole-src/issues/5182
-        /**
-         * xdebug will hook zend_execute_ex to xdebug_execute_ex.
-         * This would cause php_swoole_load_library function not to execute correctly, so it must be replaced
-         * with the execute_ex function.
-         */
-        void (*old_zend_execute_ex)(zend_execute_data * execute_data) = nullptr;
-        if (UNEXPECTED(zend_execute_ex != execute_ex)) {
-            old_zend_execute_ex = zend_execute_ex;
-            zend_execute_ex = execute_ex;
-        }
-
+        // Each Zend VM owns its library definitions. The loader compiles and executes them
+        // locally, leaving process-global compiler/executor hooks intact for other threads.
         php_swoole_load_library();
-
-        if (UNEXPECTED(old_zend_execute_ex)) {
-            zend_execute_ex = old_zend_execute_ex;
-            old_zend_execute_ex = nullptr;
-        }
     }
 
 #ifdef ZEND_SIGNALS
@@ -1532,14 +1517,15 @@ PHP_RINIT_FUNCTION(swoole) {
 }
 
 PHP_RSHUTDOWN_FUNCTION(swoole) {
+    php_swoole_name_resolver_rshutdown();
+    php_swoole_client_rshutdown();
+
     if (!SWOOLE_G(cli)) {
-        php_swoole_client_rshutdown();
         return SUCCESS;
     }
 
     SWOOLE_G(req_status) = PHP_SWOOLE_RSHUTDOWN_BEGIN;
 
-    php_swoole_client_rshutdown();
 #ifndef _WIN32
     php_swoole_server_rshutdown();
     php_swoole_http_server_rshutdown();

@@ -366,6 +366,7 @@ void php_swoole_tracer_rinit();
 void php_swoole_http_response_rshutdown();
 void php_swoole_async_coro_rshutdown();
 void php_swoole_coroutine_rshutdown();
+void php_swoole_name_resolver_rshutdown();
 void php_swoole_coroutine_scheduler_rshutdown();
 void php_swoole_runtime_rshutdown();
 void php_swoole_timer_rshutdown();
@@ -955,7 +956,7 @@ static sw_inline zend_bool sw_zend_is_callable_ex(zval *zcallable,
 // workers. Unwind only these C++ frames, catch at Server::start()/Process\Pool::start(), and leave
 // EG(exception) untouched. PhpUnwindExit only transfers control to ZendVM; it is neither the Zend
 // UnwindExit object nor an additional exit state.
-struct PhpUnwindExit {};
+struct PhpUnwindExit : swoole::ProcessExitException {};
 
 zend_result sw_zend_exception_error(zend_object *exception, int severity);
 

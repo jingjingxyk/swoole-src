@@ -25,6 +25,7 @@
 #include "swoole_api.h"
 
 #include <atomic>
+#include <cstdio>
 #include <stdexcept>
 #include <type_traits>
 
@@ -43,6 +44,46 @@ static int reactor_destroy_count;
 
 static_assert(!std::is_copy_constructible<Reactor>::value, "A reactor must exclusively own its backend");
 static_assert(!std::is_copy_assignable<Reactor>::value, "A reactor must exclusively own its backend");
+
+#if defined(HAVE_EPOLL) || defined(HAVE_KQUEUE)
+TEST(reactor, native_descriptor_closes_on_exec) {
+    std::vector<Reactor::Type> types;
+#ifdef HAVE_EPOLL
+    types.push_back(Reactor::TYPE_EPOLL);
+#endif
+#ifdef HAVE_KQUEUE
+    types.push_back(Reactor::TYPE_KQUEUE);
+#endif
+    const auto style = ::testing::GTEST_FLAG(death_test_style);
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    ON_SCOPE_EXIT {
+        ::testing::GTEST_FLAG(death_test_style) = style;
+    };
+    for (auto type : types) {
+        SCOPED_TRACE(type);
+        Reactor reactor(16, type);
+        ASSERT_TRUE(reactor.ready());
+        const int flags = fcntl(reactor.native_handle, F_GETFD);
+        ASSERT_GE(flags, 0);
+        EXPECT_NE(flags & FD_CLOEXEC, 0);
+
+        ASSERT_EXIT(
+            do {
+                // Create after the death-test fork: kqueue itself is not inherited across fork.
+                Reactor child_reactor(16, type);
+                if (!child_reactor.ready()) {
+                    _exit(2);
+                }
+                char fd[32];
+                std::snprintf(fd, sizeof(fd), "%d", child_reactor.native_handle);
+                execl("/bin/sh", "sh", "-c", "test ! -e \"/dev/fd/$1\"", "sh", fd, static_cast<char *>(nullptr));
+                _exit(3);
+            } while (0),
+            ::testing::ExitedWithCode(0),
+            "");
+    }
+}
+#endif
 
 TEST(reactor, wrapper_init_preserves_existing_reactor) {
     ASSERT_EQ(swoole_event_init(0), SW_OK);
@@ -528,6 +569,156 @@ TEST(reactor, write) {
     ret = swoole_event_wait();
     ASSERT_EQ(ret, SW_OK);
     ASSERT_EQ(SwooleTG.reactor, nullptr);
+}
+
+TEST(reactor, write_failure_without_error_handler) {
+    UnixSocket p(true, SOCK_STREAM);
+    ASSERT_TRUE(p.ready());
+    p.set_blocking(false);
+    p.set_buffer_size(65536);
+
+    ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+
+    auto sock = p.get_socket(true);
+    sock->buffer_size = 2 * 1024 * 1024;
+
+    String str(512 * 1024);
+    str.append_random_bytes(str.size - 1, false);
+    str.append('\0');
+    // The peer does not read, so the data stays queued.
+    ASSERT_EQ(swoole_event_write(sock, str.value(), str.get_length()), (ssize_t) str.get_length());
+    ASSERT_GT(sock->get_out_buffer_length(), 0);
+
+    // The queued data can never be written, and no error handler is registered for SW_FD_PIPE.
+    ::close(p.get_socket(false)->get_fd());
+
+    auto previous = signal(SIGPIPE, SIG_IGN);
+    EXPECT_EQ(swoole_event_wait(), SW_OK);
+    signal(SIGPIPE, previous);
+}
+
+TEST(reactor, write_empty_data_ignores_stale_errno) {
+    UnixSocket p(true, SOCK_STREAM);
+    ASSERT_TRUE(p.ready());
+    p.set_blocking(false);
+
+    ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+    auto sock = p.get_socket(true);
+
+    errno = EAGAIN;
+    EXPECT_EQ(swoole_event_write(sock, "", 0), 0);
+    errno = EINTR;
+    EXPECT_EQ(swoole_event_write(sock, "", 0), 0);
+    EXPECT_EQ(sock->get_out_buffer_length(), 0);
+
+    swoole_event_free();
+}
+
+TEST(reactor, writev_empty_data_ignores_stale_errno) {
+    UnixSocket sockets(true, SOCK_STREAM);
+    ASSERT_TRUE(sockets.ready());
+    ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+    ON_SCOPE_EXIT {
+        swoole_event_free();
+    };
+    auto *sender = sockets.get_socket(true);
+    iovec empty{};
+    for (int error : {EAGAIN, EINTR}) {
+        sw_set_errno(error);
+        EXPECT_EQ(Reactor::_writev(sw_reactor(), sender, nullptr, 0), 0);
+        sw_set_errno(error);
+        EXPECT_EQ(Reactor::_writev(sw_reactor(), sender, &empty, 1), 0);
+    }
+    EXPECT_EQ(sender->out_buffer, nullptr);
+    EXPECT_FALSE(sender->isset_writable_event());
+}
+
+TEST(reactor, writev_partial_send_preserves_queued_bytes_and_following_writes) {
+    UnixSocket sockets(true, SOCK_STREAM);
+    ASSERT_TRUE(sockets.ready());
+    sockets.set_blocking(false);
+    sockets.set_buffer_size(4096);
+    ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+    ON_SCOPE_EXIT {
+        swoole_event_free();
+    };
+    auto *sender = sockets.get_socket(true);
+    auto *receiver = sockets.get_socket(false);
+    sender->buffer_size = 2 * 1024 * 1024;
+
+    std::string payload(512 * 1024, '\0');
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>(i % 251);
+    }
+    const std::string suffix = "following scalar write";
+    const std::string expected = payload + suffix;
+    iovec iov[] = {{&payload[0], 31}, {&payload[31], 196613}, {&payload[196644], payload.size() - 196644}};
+    ASSERT_EQ(Reactor::_writev(sw_reactor(), sender, iov, 3), static_cast<ssize_t>(payload.size()));
+    // The small kernel buffer forces a positive short write across descriptor boundaries.
+    ASSERT_GT(sender->get_out_buffer_length(), 0u);
+    ASSERT_LT(sender->get_out_buffer_length(), payload.size() - iov[0].iov_len);
+    ASSERT_TRUE(sender->isset_writable_event());
+    ASSERT_EQ(Reactor::_write(sw_reactor(), sender, suffix.data(), suffix.size()), static_cast<ssize_t>(suffix.size()));
+    // Queued tails must own their bytes after the synchronous write call returns.
+    payload.assign(payload.size(), '?');
+
+    Event event{};
+    event.fd = sender->fd;
+    event.socket = sender;
+    std::string received;
+    received.reserve(expected.size());
+    while (received.size() < expected.size()) {
+        if (!Buffer::empty(sender->out_buffer)) {
+            ASSERT_EQ(Reactor::_writable_callback(sw_reactor(), &event), SW_OK);
+        }
+        ASSERT_EQ(receiver->wait_event(1000, SW_EVENT_READ), SW_OK);
+        char buffer[8192];
+        const auto n = receiver->recv(buffer, sizeof(buffer), 0);
+        ASSERT_GT(n, 0);
+        received.append(buffer, n);
+    }
+    EXPECT_EQ(received, expected);
+    EXPECT_EQ(sender->get_out_buffer_length(), 0u);
+    EXPECT_FALSE(sender->isset_writable_event());
+}
+
+TEST(reactor, write_uses_socket_error_for_backpressure_and_failure) {
+    ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+    ON_SCOPE_EXIT {
+        swoole_event_free();
+    };
+    auto socket = std::unique_ptr<network::Socket, void (*)(network::Socket *)>(
+        make_socket(SW_SOCK_UDP, SW_FD_DGRAM_CLIENT, SW_SOCK_NONBLOCK),
+        [](network::Socket *socket) { socket->free(); });
+    ASSERT_NE(socket, nullptr);
+    int attempts = 0;
+    std::function<ssize_t()> send = [&]() -> ssize_t {
+        ++attempts;
+        errno = EINVAL;
+        sw_set_errno(EAGAIN);
+        return -1;
+    };
+    auto append = [](Buffer *buffer) { buffer->append(SW_STRL("data")); };
+    EXPECT_EQ(Reactor::write_func(sw_reactor(), socket.get(), 4, send, append), 4);
+    EXPECT_EQ(attempts, 1);
+    ASSERT_NE(socket->out_buffer, nullptr);
+    EXPECT_EQ(socket->get_out_buffer_length(), 4);
+    EXPECT_TRUE(socket->isset_writable_event());
+
+    ASSERT_EQ(sw_reactor()->del(socket.get()), SW_OK);
+    socket->out_buffer->pop();
+    swoole_set_last_error(0);
+    send = [&]() -> ssize_t {
+        ++attempts;
+        errno = EAGAIN;
+        sw_set_errno(ECONNRESET);
+        return -1;
+    };
+    EXPECT_EQ(Reactor::write_func(sw_reactor(), socket.get(), 4, send, append), SW_ERR);
+    EXPECT_EQ(attempts, 2);
+    EXPECT_EQ(swoole_get_last_error(), ECONNRESET);
+    EXPECT_EQ(socket->get_out_buffer_length(), 0);
+    EXPECT_TRUE(socket->removed);
 }
 
 TEST(reactor, wait_timeout) {
@@ -1292,4 +1483,126 @@ TEST(reactor, handle_fail) {
     ret = swoole_event_wait();
     ASSERT_EQ(ret, SW_OK);
     ASSERT_EQ(SwooleTG.reactor, nullptr);
+}
+
+TEST(reactor, callback_manager_survives_destroy_in_callback) {
+    int ran = 0, dropped = 0;
+    auto *manager = new CallbackManager();
+    manager->append(
+        [&](void *) {
+            ran++;
+            delete manager;
+        },
+        nullptr);
+    manager->append([&](void *) { ran++; }, &dropped, [](void *p) { ++*static_cast<int *>(p); });
+    manager->execute();
+    // The task after the destroying one is dropped with the manager, not executed.
+    EXPECT_EQ(ran, 1);
+    EXPECT_EQ(dropped, 1);
+}
+
+TEST(reactor, callback_manager_order_and_splice) {
+    std::string order;
+    CallbackManager manager, other;
+    manager.append([&](void *) { order += 'b'; }, nullptr);
+    manager.prepend([&](void *) { order += 'a'; }, nullptr);
+    manager.append([&](void *) { order += 'c'; }, nullptr);
+    other.append([&](void *) { order += 'x'; }, nullptr);
+    other.append([&](void *) { order += 'y'; }, nullptr);
+    manager.prepend(other);
+    EXPECT_TRUE(other.empty());
+    manager.execute();
+    EXPECT_EQ(order, "xyabc");
+    EXPECT_TRUE(manager.empty());
+    EXPECT_NO_THROW(manager.execute());
+}
+
+TEST(reactor, callback_manager_discard_semantics) {
+    int ran_discard = 0, unrun_discard = 0;
+    auto discard = [](void *p) { ++*static_cast<int *>(p); };
+    {
+        CallbackManager manager;
+        manager.append([](void *) {}, &ran_discard, discard);
+        manager.execute();
+        // a task that has run is owned by its callback, discard must not be called
+        EXPECT_EQ(ran_discard, 0);
+        manager.append([](void *) {}, &unrun_discard, discard);
+        manager.prepend([](void *) {}, &unrun_discard, discard);
+    }
+    // tasks dropped by the destructor are discarded exactly once each
+    EXPECT_EQ(unrun_discard, 2);
+}
+
+TEST(reactor, callback_manager_reentrant_execute) {
+    std::string order;
+    CallbackManager manager;
+    manager.append(
+        [&](void *) {
+            order += '1';
+            // appended during execution: runs in the same pass, after the existing tasks
+            manager.append([&](void *) { order += '4'; }, nullptr);
+            manager.prepend([&](void *) { order += '2'; }, nullptr);
+            manager.execute();
+            order += '3';
+        },
+        nullptr);
+    manager.append([&](void *) { order += 'b'; }, nullptr);
+    manager.execute();
+    EXPECT_EQ(order, "1" "2" "b" "4" "3");
+    EXPECT_TRUE(manager.empty());
+}
+
+TEST(reactor, callback_manager_exception_keeps_remaining) {
+    int ran = 0, discarded = 0;
+    CallbackManager manager;
+    manager.append([](void *) { throw std::runtime_error("x"); }, nullptr);
+    manager.append([&](void *) { ran++; }, &discarded, [](void *p) { ++*static_cast<int *>(p); });
+    EXPECT_THROW(manager.execute(), std::runtime_error);
+    EXPECT_FALSE(manager.empty());
+    // the guard must be reset: a later execute and destroy work normally
+    manager.execute();
+    EXPECT_EQ(ran, 1);
+    EXPECT_EQ(discarded, 0);
+}
+
+TEST(reactor, callback_manager_nested_destroy) {
+    int ran = 0, dropped = 0;
+    auto *manager = new CallbackManager();
+    manager->append(
+        [&](void *) {
+            ran++;
+            manager->append([&](void *) { ran++; }, &dropped, [](void *p) { ++*static_cast<int *>(p); });
+            // the inner execute destroys the manager, the outer one must stop without touching it
+            manager->prepend(
+                [&](void *) {
+                    ran++;
+                    delete manager;
+                },
+                nullptr);
+            manager->execute();
+            ran += 100;
+        },
+        nullptr);
+    manager->append([&](void *) { ran++; }, nullptr);
+    manager->execute();
+    EXPECT_EQ(dropped, 1);
+    EXPECT_EQ(ran, 102);
+}
+
+TEST(reactor, callback_manager_does_not_copy_callables) {
+    struct CopyCounter {
+        int *copies;
+        explicit CopyCounter(int *c) : copies(c) {}
+        CopyCounter(const CopyCounter &o) : copies(o.copies) {
+            ++*copies;
+        }
+        CopyCounter(CopyCounter &&o) noexcept : copies(o.copies) {}
+        void operator()(void *) const {}
+    };
+    int copies = 0;
+    CallbackManager manager;
+    manager.append(CopyCounter(&copies), nullptr);
+    manager.prepend(CopyCounter(&copies), nullptr);
+    manager.execute();
+    EXPECT_EQ(copies, 0);
 }

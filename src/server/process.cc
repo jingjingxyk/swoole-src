@@ -92,11 +92,18 @@ void Factory::kill_event_workers() const {
         return;
     }
 
+    // Nonpositive PIDs are group/wildcard selectors, not individual worker identities.
     SW_LOOP_N(server_->worker_num) {
+        if (sw_unlikely(server_->workers[i].pid <= 0)) {
+            continue;
+        }
         swoole_trace_log(SW_TRACE_SERVER, "kill worker#%d[pid=%d]", server_->workers[i].id, server_->workers[i].pid);
         swoole_kill(server_->workers[i].pid, SIGTERM);
     }
     SW_LOOP_N(server_->worker_num) {
+        if (sw_unlikely(server_->workers[i].pid <= 0)) {
+            continue;
+        }
         swoole_trace_log(SW_TRACE_SERVER, "wait worker#%d[pid=%d]", server_->workers[i].id, server_->workers[i].pid);
         if (swoole_waitpid(server_->workers[i].pid, &status, 0) < 0) {
             swoole_sys_warning("waitpid(%d) failed", server_->workers[i].pid);
@@ -262,8 +269,20 @@ bool ProcessFactory::dispatch(SendData *task) {
             // the connection, rather than interpret the discard as a callback failure.
             return true;
         case Server::DISPATCH_RESULT_CLOSE_CONNECTION:
-            // TODO: close connection
-            return false;
+            // Datagram input has no connection to close; consume just this packet.
+            if (Server::is_dgram_event(task->info.type)) {
+                return true;
+            }
+            // This runs on the owning reactor. Use the normal close handshake so the
+            // worker receives onClose once, rather than relying on a parser to close
+            // after a failed dispatch (raw TCP has no such parser failure handling).
+            // schedule_worker() falls back for control events, preventing recursion
+            // or loss when the same callback also returns CLOSE for this notification.
+            do {
+                auto *conn = server_->get_connection(fd);
+                return conn && conn->active &&
+                       server_->request_close(sw_reactor(), conn, ConnectionCloseReason::APPLICATION) == SW_OK;
+            } while (0);
         default:
             swoole_warning("invalid target worker id[%d]", target_worker_id);
             return false;

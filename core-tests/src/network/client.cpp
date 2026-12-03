@@ -3,6 +3,7 @@
 #include "test_process.h"
 #include "core-tests/include/test_core.h"
 #include "swoole_async.h"
+#include "swoole_signal.h"
 
 #include <future>
 #include <random>
@@ -188,6 +189,50 @@ TEST(client, async_tcp6) {
 
 TEST(client, async_tcp6_dns) {
     test_async_client_tcp("localhost", swoole::test::get_random_port(), SW_SOCK_TCP6);
+}
+
+TEST(client, async_udp_spurious_read_does_not_wait) {
+    ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+    ON_SCOPE_EXIT {
+        swoole_event_free();
+    };
+    Client cli(SW_SOCK_UDP, true);
+    ASSERT_TRUE(cli.ready());
+    ASSERT_EQ(cli.bind(TEST_HOST, 0), SW_OK);
+    int received = 0;
+    cli.onConnect = [](Client *) {};
+    cli.onReceive = [&received](Client *, const char *, size_t) { ++received; };
+    ASSERT_EQ(cli.connect(TEST_HOST, 9, 1), SW_OK);
+    // No datagram is queued: simulate a readiness notification which no longer has data.
+    // Bound the old synchronous path as well; the regression is a poll timeout/error, not a timing assertion.
+    cli.socket->read_timeout = 0.01;
+    swoole_set_last_error(0);
+    swoole::Event event{};
+    event.fd = cli.socket->get_fd();
+    event.socket = cli.socket;
+    event.type = SW_FD_DGRAM_CLIENT;
+    auto handler = sw_reactor()->get_handler(SW_FD_DGRAM_CLIENT, SW_EVENT_READ);
+    ASSERT_NE(handler, nullptr);
+    EXPECT_EQ(handler(sw_reactor(), &event), SW_OK);
+    EXPECT_EQ(sw_errno(), EAGAIN);
+    EXPECT_EQ(swoole_get_last_error(), 0);
+    EXPECT_EQ(received, 0);
+    EXPECT_EQ(cli.close(), SW_OK);
+}
+
+TEST(client, sync_udp_nonblocking_descriptor_waits_for_timeout) {
+    Client cli(SW_SOCK_UDP, false);
+    ASSERT_TRUE(cli.ready());
+    ASSERT_EQ(cli.bind(TEST_HOST, 0), SW_OK);
+    ASSERT_EQ(cli.connect(TEST_HOST, 9, 1), SW_OK);
+    ASSERT_TRUE(cli.socket->set_nonblock());
+    cli.socket->read_timeout = 0.01;
+    swoole_set_last_error(0);
+    char buffer[16];
+    EXPECT_EQ(cli.recv(buffer, sizeof(buffer), 0), SW_ERR);
+    EXPECT_EQ(sw_errno(), EAGAIN);
+    EXPECT_EQ(swoole_get_last_error(), SW_ERROR_SOCKET_POLL_TIMEOUT);
+    EXPECT_EQ(cli.close(), SW_OK);
 }
 
 static void test_async_client_dns_detach(swSocketType type, bool destroy, bool completed) {
@@ -474,6 +519,115 @@ TEST(client, async_tcp_http_proxy_handshake_fail) {
     kill(pid, SIGTERM);
     int status;
     waitpid(pid, &status, 0);
+}
+
+static void test_proxy_initial_send_failure(bool socks5, double timeout, bool delete_on_error) {
+    ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+    ON_SCOPE_EXIT {
+        if (swoole_event_is_available()) {
+            swoole_event_free();
+        }
+    };
+    // Exercise the returned send error rather than terminating on the peer's reset.
+    swoole::SignalGuard ignore_sigpipe({SIGPIPE}, [](int) {});
+    auto *listener = swoole::make_server_socket(SW_SOCK_TCP, TEST_HOST, 0);
+    ASSERT_NE(listener, nullptr);
+    ON_SCOPE_EXIT {
+        listener->free();
+    };
+    ASSERT_EQ(listener->get_name(), SW_OK);
+    ASSERT_TRUE(listener->set_kernel_read_timeout(1));
+
+    int connected = 0;
+    int closed = 0;
+    int received = 0;
+    int errors = 0;
+    int send_error = 0;
+    auto client = std::make_unique<Client>(SW_SOCK_TCP, true);
+    ASSERT_TRUE(client->ready());
+    client->onConnect = [&](Client *) { ++connected; };
+    client->onClose = [&](Client *) { ++closed; };
+    client->onReceive = [&](Client *, const char *, size_t) { ++received; };
+    client->onError = [&](Client *failed) {
+        ++errors;
+        send_error = swoole_get_last_error();
+        EXPECT_TRUE(failed->closed);
+        EXPECT_FALSE(failed->active);
+        EXPECT_TRUE(failed->socket->removed);
+        EXPECT_EQ(failed->timer, nullptr);
+        if (delete_on_error) {
+            client.reset();
+        }
+    };
+    if (socks5) {
+        client->set_socks5_proxy(TEST_HOST, listener->info.get_port());
+    } else {
+        client->set_http_proxy(TEST_HOST, listener->info.get_port());
+    }
+    ASSERT_EQ(client->connect("127.0.0.1", 80, timeout), SW_OK);
+    auto *peer = listener->accept();
+    ASSERT_NE(peer, nullptr);
+    ON_SCOPE_EXIT {
+        peer->free();
+    };
+    linger reset{1, 0};
+    ASSERT_EQ(peer->set_option(SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), SW_OK);
+    peer->close_fd();
+
+    pollfd ready{};
+    ready.fd = client->socket->get_fd();
+    ready.events = POLLIN;
+    ASSERT_GT(::poll(&ready, 1, 1000), 0);
+    int socket_error = 0;
+    ASSERT_EQ(client->socket->get_option(SOL_SOCKET, SO_ERROR, &socket_error), SW_OK);
+    ASSERT_EQ(socket_error, ECONNRESET);
+    // Clear the reset so Client_onWrite passes its connect check and fails specifically in send().
+    // This makes the reset-between-connect-check-and-handshake-send case deterministic.
+    swoole::Event event{};
+    event.fd = ready.fd;
+    event.type = SW_FD_STREAM_CLIENT;
+    event.socket = client->socket;
+    auto handler = sw_reactor()->get_handler(SW_FD_STREAM_CLIENT, SW_EVENT_WRITE);
+    ASSERT_NE(handler, nullptr);
+    EXPECT_EQ(handler(sw_reactor(), &event), SW_OK);
+    EXPECT_EQ(errors, 1);
+    EXPECT_TRUE(send_error == EPIPE || send_error == ECONNRESET || send_error == ENOTCONN);
+    if (delete_on_error) {
+        EXPECT_EQ(client, nullptr);
+    } else {
+        EXPECT_TRUE(client->closed);
+        EXPECT_FALSE(client->active);
+        EXPECT_EQ(client->timer, nullptr);
+        EXPECT_TRUE(client->socket->removed);
+    }
+    // Bound the broken implementation too: do not leave its active socket or timer in the reactor.
+    if (client && !client->closed) {
+        client->active = false;
+        client->close();
+    }
+    ASSERT_EQ(swoole_event_wait(), SW_OK);
+    EXPECT_EQ(errors, 1);
+    EXPECT_EQ(connected, 0);
+    EXPECT_EQ(closed, 0);
+    EXPECT_EQ(received, 0);
+}
+
+TEST(client, async_tcp_socks5_proxy_initial_send_fail) {
+    for (const auto timeout : {0.0, 0.5}) {
+        for (const auto delete_on_error : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "timeout=" << timeout << ", delete_on_error=" << delete_on_error);
+            test_proxy_initial_send_failure(true, timeout, delete_on_error);
+        }
+    }
+}
+
+TEST(client, async_tcp_http_proxy_initial_send_fail) {
+    for (const auto timeout : {0.0, 0.5}) {
+        for (const auto delete_on_error : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "timeout=" << timeout << ", delete_on_error=" << delete_on_error);
+            test_proxy_initial_send_failure(false, timeout, delete_on_error);
+        }
+    }
 }
 
 TEST(client, async_tcp_socks5_proxy_handshake_fail) {

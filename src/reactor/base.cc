@@ -239,22 +239,27 @@ int Reactor::_close(Reactor *reactor, Socket *socket) {
     return SW_OK;
 }
 
-ssize_t Reactor::write_func(const Reactor *reactor,
-                            Socket *socket,
-                            const size_t _len,
-                            const std::function<ssize_t()> &send_fn,
-                            const std::function<void(Buffer *buffer)> &append_fn) {
+// These callbacks run synchronously and never escape this call. Keep their concrete
+// types so ordinary writes do not allocate temporary std::function targets.
+template <typename SendFn, typename AppendFn>
+static ssize_t reactor_write_impl(
+    const Reactor *reactor, Socket *socket, const size_t _len, const SendFn &send_fn, const AppendFn &append_fn) {
     Buffer *buffer = socket->out_buffer;
+
+    // Nothing to write. A zero-byte send would otherwise be judged by a stale errno, and Buffer rejects empty chunks.
+    if (sw_unlikely(_len == 0)) {
+        return 0;
+    }
 
     if (socket->buffer_size == 0) {
         socket->set_memory_buffer_size(Socket::default_buffer_size);
     }
 
-    if (socket->nonblock == 0) {
+    if (sw_unlikely(socket->nonblock == 0)) {
         socket->set_fd_option(1, -1);
     }
 
-    if ((uint32_t) _len > socket->buffer_size) {
+    if (sw_unlikely(_len > socket->buffer_size)) {
         swoole_error_log(SW_LOG_WARNING,
                          SW_ERROR_PACKAGE_LENGTH_TOO_LARGE,
                          "data packet is too large, cannot exceed the socket buffer size");
@@ -263,6 +268,7 @@ ssize_t Reactor::write_func(const Reactor *reactor,
 
     if (Buffer::empty(buffer)) {
         ssize_t retval;
+        int error;
         if (socket->ssl_send_) {
             goto _alloc_buffer;
         }
@@ -275,7 +281,11 @@ ssize_t Reactor::write_func(const Reactor *reactor,
             } else {
                 goto _alloc_buffer;
             }
-        } else if (socket->catch_write_error(errno) == SW_WAIT) {
+        }
+        // Socket failures use WSAGetLastError() on Windows, independently of the C runtime's errno.
+        // Read it only after a failed send, and preserve it across buffering and error classification.
+        error = sw_errno();
+        if (socket->catch_write_error(error) == SW_WAIT) {
         _alloc_buffer:
             if (!socket->out_buffer) {
                 buffer = new Buffer(socket->chunk_size);
@@ -290,10 +300,10 @@ ssize_t Reactor::write_func(const Reactor *reactor,
              * Ensure that the async write operation either succeeds completely or fails entirely.
              */
             goto _append_buffer;
-        } else if (errno == EINTR) {
+        } else if (error == EINTR) {
             goto _do_send;
         } else {
-            swoole_set_last_error(errno);
+            swoole_set_last_error(error);
             return SW_ERR;
         }
     } else {
@@ -312,6 +322,15 @@ ssize_t Reactor::write_func(const Reactor *reactor,
     return _len;
 }
 
+// Retain the existing C++ entry point for callers that already use type-erased callbacks.
+ssize_t Reactor::write_func(const Reactor *reactor,
+                            Socket *socket,
+                            const size_t _len,
+                            const std::function<ssize_t()> &send_fn,
+                            const std::function<void(Buffer *buffer)> &append_fn) {
+    return reactor_write_impl(reactor, socket, _len, send_fn, append_fn);
+}
+
 ssize_t Reactor::_write(Reactor *reactor, Socket *socket, const void *buf, size_t n) {
     ssize_t send_bytes = 0;
     auto send_fn = [&send_bytes, socket, buf, n]() -> ssize_t {
@@ -322,7 +341,7 @@ ssize_t Reactor::_write(Reactor *reactor, Socket *socket, const void *buf, size_
         ssize_t offset = send_bytes > 0 ? send_bytes : 0;
         buffer->append(static_cast<const char *>(buf) + offset, n - offset);
     };
-    return write_func(reactor, socket, n, send_fn, append_fn);
+    return reactor_write_impl(reactor, socket, n, send_fn, append_fn);
 }
 
 ssize_t Reactor::_writev(Reactor *reactor, Socket *socket, const iovec *iov, size_t iovcnt) {
@@ -344,7 +363,7 @@ ssize_t Reactor::_writev(Reactor *reactor, Socket *socket, const iovec *iov, siz
         ssize_t offset = send_bytes > 0 ? send_bytes : 0;
         buffer->append(iov, iovcnt, offset);
     };
-    return write_func(reactor, socket, n, send_fn, append_fn);
+    return reactor_write_impl(reactor, socket, n, send_fn, append_fn);
 }
 
 int Reactor::_writable_callback(Reactor *reactor, Event *ev) {
@@ -434,7 +453,7 @@ void Reactor::defer(const Callback &cb, void *data) {
     defer(cb, data, nullptr);
 }
 
-void Reactor::defer(const Callback &cb, void *data, CallbackManager::Cleanup discard) {
+void Reactor::defer(const Callback &cb, void *data, Cleanup discard) {
     if (defer_tasks == nullptr) {
         auto tasks = std::make_unique<CallbackManager>();
         tasks->append(cb, data, discard);

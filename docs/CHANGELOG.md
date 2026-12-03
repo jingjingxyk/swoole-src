@@ -4,6 +4,50 @@
 
 ### Bug fixes
 
+- Update Server send-queue statistics after short vectored writes, including progress made before backpressure.
+- Preserve PHP's controlled worker shutdown through inherited manager frames in PROCESS mode, including delayed memory-limit errors and their exit status.
+- Mark epoll and kqueue reactor descriptors close-on-exec so an executed program does not retain them.
+- Advance overdue periodic timers in constant time while preserving their original phase and callback count; release timers whose next deadline cannot be represented.
+- Avoid temporary callback allocations in Reactor scalar and vectored writes while preserving the existing C++ callback interface and partial-write buffering behavior.
+- Store timer priorities and pointers in a vector-backed indexed min-heap inside Timer, removing the standalone Heap abstraction and per-timer heap-node allocation while retaining timer ordering, cancellation and linear teardown.
+- Batch consecutive plain-stream output chunks into bounded vectored writes, preserving partial-write offsets, send accounting, datagram boundaries and sendfile/close ordering.
+- Allocate queued BufferChunk headers and their data together, reducing per-chunk allocations while retaining standalone chunk ownership and control-chunk cleanup.
+- Keep small coroutine I/O vectors in inline storage, avoiding descriptor-array allocations while preserving owned originals and independent partial-I/O cursors.
+- Drain queued Windows IOCP completions before timers and deferred callbacks consume readiness results, so hooked `stream_select()` includes every already-ready descriptor. Bound each drain pass to the current submission count to keep timers and deferred tasks progressing.
+- Revalidate borrowed sockets' IOCP association when registering reactor events, so native PHP socket closure and descriptor reuse cannot leave a new socket without completion notifications.
+- Close asynchronous Clients and report `onError` immediately when the initial SOCKS5 or HTTP proxy handshake send fails, instead of leaving the connection active until timeout or indefinitely.
+- Read generic spinlock contention state atomically with relaxed ordering, retaining CAS acquisition and release semantics without adding read-modify-write operations to the spin loop.
+- Return to the reactor when io_uring submission reports `EBUSY`, allowing completion queues to drain before retrying instead of blocking the event loop in a sleep/retry loop.
+- Make hooked `stream_socket_sendto()` wait cooperatively under backpressure when a destination is supplied, honoring write timeouts and cancellation while keeping nonblocking and zero-timeout sends immediate.
+- Make native io_uring `stat()` follow symbolic links and route `lstat()` through a separate no-follow operation, matching operating-system metadata and errors for file, directory and dangling links.
+- Release shared coroutine locks with atomic release ordering and read their state atomically, ensuring protected writes are published before another process acquires the lock.
+- Preserve every byte received after an HTTP Client WebSocket handshake, including partial frame headers and complete empty frames, so the first frame is not lost when it arrives with the HTTP 101 response.
+- Use socket error codes for asynchronous Reactor sends on Windows, preserving buffered writes on backpressure and reporting fatal socket failures independently of stale C runtime errors.
+- Keep asynchronous UDP Client reads nonblocking and return transient read failures to the reactor. Use synchronous waiting and timeout handling for synchronous UDP clients, including nonblocking descriptors.
+- Remove the redundant Windows Mutex ownership flag, preventing an old owner from overwriting a new owner's state after releasing the lock.
+- Isolate PHP serialization locks, options and reference tables when creating or switching coroutines, including empty states, so a suspended serializer cannot corrupt another coroutine's serialized references.
+- Initialize HTTP/2 Server peer settings from protocol defaults instead of local receive configuration. Omitted peer settings now retain their initial frame, HPACK, window and concurrency limits while local SETTINGS advertisements remain unchanged.
+- Apply the constructor's coroutine/IPC restrictions to Process Pool `set()`. Reject coroutine mode for socket and message-queue IPC before changing pool or global options, preserving synchronous operation after a rejected update.
+- Keep Event callbacks unchanged when `Event::set()` fails validation or a reactor update. Release unused callback candidates on errors, and defer replaced callbacks only after successful updates.
+- Validate the complete `task_tmpdir` template, directory type and write/search permissions before replacing the global task-file path. Preserve the previous path on failure, and make Server `set()` reject invalid directories before applying other options.
+- Ignore empty Server datagrams without reporting stale receive errors or stopping the receive drain loop. Preserve PHP callback behavior; accepting empty packets requires a native-only option that defaults to disabled, and empty DTLS datagrams never create sessions.
+- Keep Task Worker management commands out of `tasking_num` and `task_count`, preserving ordinary task accounting and command failure cleanup.
+- Release Server command socket pairs through a single RAII owner, including servers discarded before startup, after borrowed MessageBus wrappers are released.
+- Compute Unix datagram routing CRC32 from the effective peer path instead of the sockaddr size, excluding terminators, padding and stale receive-buffer bytes.
+- Hash complete Unix peer socket paths in IPMOD dispatch instead of treating the address as an IPv6 sockaddr. Ignore pathname padding, preserve abstract-name bytes, and use FDMOD for unnamed peers.
+- Hash only the IPv6 address in IPMOD dispatch, keeping TCP and UDP senders with the same address on the same worker regardless of their source port or other sockaddr metadata.
+- Compute UDP6 routing CRC32 from the complete 16-byte IPv6 address, avoiding dependence on stale address-formatting buffer contents and source ports.
+- Dispatch datagrams without looking up TCP connection slots. Preserve custom dispatch and supported UDP policies, and fall back to FDMOD for unsupported datagram dispatch modes.
+- Validate native cURL multi/easy ownership through object handlers instead of the writable marker, and preserve libcurl removal results without detaching an easy handle from another multi.
+- Apply custom dispatch discard/close results only to incoming data. Keep lifecycle notifications deliverable and actually close TCP connections when dispatch requests it, including raw TCP input.
+- Preserve each `stream_select()` input set's keys, duplicate streams and order, and count descriptors once per ready set.
+- Return zero on coroutine `poll()` timeouts, clear stale result flags, and preserve duplicate descriptor entries and their individual event masks.
+- Preserve `waitpid()` process-group selection and exit reporting with io_uring, accept a null status pointer, and reject unsupported wait options without consuming a child status.
+- Fix recursive IOCP polling caused by the Windows `poll` compatibility macro. Let coroutine cancellation and Socket close interrupt polling, drain its I/O binding before releasing the descriptor, and reject invalid-descriptor readiness.
+- Retry backpressured task-result forwards after `ENOBUFS`, preventing coroutine task waits from timing out during worker reload on macOS when writable notifications do not resume forwarding.
+- Rearm Server `BufferFull` after output drains even without a `BufferEmpty` callback. Reject unreachable or overlapping output watermarks before worker startup, and publish Full state before native callbacks can reenter sending or close the connection. See [Server buffer notifications](server-events.md#buffer-notifications).
+- Make synchronous HTTP/2 `Response::write()` accept the complete DATA chunk or reject it without sending a prefix, preserving flow-control credit for safe retries after backpressure.
+- Load each thread's embedded PHP library without replacing process-global Zend compiler or executor hooks, avoiding races with running interpreters and retaining local library execution semantics (#6455).
 - Wake concurrent coroutine Socket close callers when the owner's I/O drain fails, preserving the failed attempt's error across retries. Prevent non-coroutine closes from prematurely resuming suspended release callbacks.
 - Fix PHP 8.5 builds with MSVC in C++14 mode by avoiding C++20 designated initializers when registering shutdown functions (#6452).
 - Keep THREAD reloads sequential across manager timers and unrelated worker exits, and avoid reloading replacements of targets that exited independently during the round.

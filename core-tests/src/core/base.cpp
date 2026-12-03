@@ -30,6 +30,7 @@
 #include <chrono>
 #include <csignal>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 
 #ifdef HAVE_FUTEX
@@ -41,6 +42,20 @@ using namespace swoole;
 using namespace std;
 
 static const string test_data("hello world\n");
+
+TEST(base, system_random_range) {
+    for (int i = 0; i < 1000; i++) {
+        int v = swoole_system_random(5, 8);
+        ASSERT_GE(v, 5);
+        ASSERT_LE(v, 8);
+    }
+    // The full int range used to overflow to a zero modulus.
+    for (int i = 0; i < 100; i++) {
+        swoole_system_random(INT_MIN, INT_MAX);
+    }
+    ASSERT_EQ(swoole_system_random(INT_MAX - 1, INT_MAX) >= INT_MAX - 1, true);
+    ASSERT_EQ(swoole_system_random(INT_MIN, INT_MIN + 1) <= INT_MIN + 1, true);
+}
 
 TEST(base, clamp) {
     static_assert(swoole::clamp<int64_t>(-1, 1, UINT32_MAX) == 1, "clamp must support constant expressions");
@@ -216,6 +231,18 @@ TEST(base, dirname) {
     ASSERT_EQ(dirname("/"), "/");
 }
 
+TEST(base, mkdir_recursive_existing) {
+    char tpl[] = "/tmp/swoole_mkdir_XXXXXX";
+    ASSERT_NE(mkdtemp(tpl), nullptr);
+    const std::string root(tpl);
+    // An existing directory without read permission already satisfies the request.
+    ASSERT_EQ(mkdir((root + "/closed").c_str(), 0300), 0);
+    ASSERT_TRUE(swoole_mkdir_recursive(root + "/closed"));
+    chmod((root + "/closed").c_str(), 0700);
+    rmdir((root + "/closed").c_str());
+    rmdir(root.c_str());
+}
+
 TEST(base, mkdir_recursive) {
     String dir(PATH_MAX + 2);
     dir.append_random_bytes(PATH_MAX, true);
@@ -224,6 +251,9 @@ TEST(base, mkdir_recursive) {
 
 TEST(base, set_task_tmpdir) {
     auto ori_tmpdir = swoole_get_task_tmpdir();
+    ON_SCOPE_EXIT {
+        EXPECT_TRUE(swoole_set_task_tmpdir(dirname(ori_tmpdir)));
+    };
     ASSERT_FALSE(swoole_set_task_tmpdir("aaa"));
 
     size_t length = SW_TASK_TMP_PATH_SIZE + 1;
@@ -262,8 +292,90 @@ TEST(base, set_task_tmpdir) {
     ASSERT_FALSE(swoole_set_task_tmpdir(dir));
 
     test::recursive_rmdir(dir.c_str());
+}
 
-    ASSERT_TRUE(swoole_set_task_tmpdir(ori_tmpdir));
+namespace {
+class TaskTmpdirTest : public testing::Test {
+  protected:
+    void SetUp() override {
+        previous = swoole_get_task_tmpdir();
+        char path[] = "/tmp/sw-task-tmpdir-XXXXXX";
+        ASSERT_NE(mkdtemp(path), nullptr);
+        root = path;
+        valid_directory = root + "/valid";
+        ASSERT_TRUE(swoole_set_task_tmpdir(valid_directory));
+        valid_template = swoole_get_task_tmpdir();
+    }
+
+    void TearDown() override {
+        if (!root.empty()) {
+            chmod((root + "/permissions").c_str(), 0700);
+            test::recursive_rmdir(root.c_str());
+        }
+        EXPECT_TRUE(swoole_set_task_tmpdir(dirname(previous)));
+    }
+
+    void expect_previous_directory_usable() {
+        EXPECT_EQ(swoole_get_task_tmpdir(), valid_template);
+        auto file = make_tmpfile();
+        ASSERT_TRUE(file.ready());
+        EXPECT_EQ(dirname(file.get_path()), valid_directory);
+        EXPECT_EQ(unlink(file.get_path().c_str()), 0);
+    }
+
+    std::string previous;
+    std::string root;
+    std::string valid_directory;
+    std::string valid_template;
+};
+}  // namespace
+
+TEST_F(TaskTmpdirTest, validates_the_complete_template_before_creating_a_directory) {
+    const size_t max_directory_length = SW_TASK_TMP_PATH_SIZE - 1 - strlen("/" SW_TASK_TMP_FILE);
+    ASSERT_LT(root.length() + 1, max_directory_length);
+    const auto too_long = root + "/" + std::string(max_directory_length - root.length(), 'x');
+    EXPECT_FALSE(swoole_set_task_tmpdir(too_long));
+    EXPECT_FALSE(file_exists(too_long));
+    expect_previous_directory_usable();
+
+    const auto boundary = root + "/" + std::string(max_directory_length - root.length() - 1, 'y');
+    ASSERT_TRUE(swoole_set_task_tmpdir(boundary));
+    EXPECT_EQ(swoole_get_task_tmpdir().length(), SW_TASK_TMP_PATH_SIZE - 1);
+    auto file = make_tmpfile();
+    ASSERT_TRUE(file.ready());
+    EXPECT_EQ(dirname(file.get_path()), boundary);
+    EXPECT_EQ(unlink(file.get_path().c_str()), 0);
+}
+
+TEST_F(TaskTmpdirTest, invalid_paths_do_not_replace_the_previous_template) {
+    const auto regular_file = root + "/file";
+    ASSERT_TRUE(file_put_contents(regular_file, "x", 1));
+    const std::vector<std::string> invalid = {"", "relative", regular_file, root + std::string("\0extra", 6)};
+    for (const auto &path : invalid) {
+        SCOPED_TRACE(path);
+        ASSERT_TRUE(swoole_set_task_tmpdir(valid_directory));
+        EXPECT_FALSE(swoole_set_task_tmpdir(path));
+        expect_previous_directory_usable();
+    }
+}
+
+TEST_F(TaskTmpdirTest, requires_write_and_search_permission_but_not_read_permission) {
+    if (geteuid() == 0) {
+        GTEST_SKIP() << "Root bypasses directory permission checks";
+    }
+    const auto directory = root + "/permissions";
+    ASSERT_EQ(mkdir(directory.c_str(), 0700), 0);
+    for (mode_t mode : {0500, 0600}) {
+        SCOPED_TRACE(mode);
+        ASSERT_EQ(chmod(directory.c_str(), mode), 0);
+        EXPECT_FALSE(swoole_set_task_tmpdir(directory));
+        expect_previous_directory_usable();
+    }
+    ASSERT_EQ(chmod(directory.c_str(), 0300), 0);
+    ASSERT_TRUE(swoole_set_task_tmpdir(directory));
+    auto file = make_tmpfile();
+    ASSERT_TRUE(file.ready());
+    EXPECT_EQ(unlink(file.get_path().c_str()), 0);
 }
 
 TEST(base, set_task_tmpdir_in_threads) {
@@ -498,6 +610,26 @@ TEST(base, spinlock) {
     t2.join();
 
     ASSERT_EQ(counter[1], n * 2);
+}
+
+TEST(base, atomic_load_relaxed_readonly) {
+    const auto size = swoole_pagesize();
+    void *memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(memory, MAP_FAILED);
+    ON_SCOPE_EXIT {
+        munmap(memory, size);
+    };
+    auto *values = static_cast<uint32_t *>(memory);
+    const uint32_t expected[] = {0, 1, UINT32_C(0x80000000), UINT32_MAX};
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        new (&values[i]) uint32_t(expected[i]);
+    }
+    ASSERT_EQ(mprotect(memory, size, PROT_READ), 0);
+    // A CAS-based "load" would write to this page and fault, even when it leaves the value unchanged.
+    const sw_atomic_t *snapshot = values;
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        EXPECT_EQ(static_cast<uint32_t>(sw_atomic_load_relaxed(snapshot + i)), expected[i]);
+    }
 }
 
 TEST(base, futex) {
