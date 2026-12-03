@@ -313,11 +313,6 @@ if (PHP_SWOOLE != "no") {
 
 	// Check for SQLite
 	if (PHP_SWOOLE_SQLITE == "yes") {
-
-	    if (PHP_PDO_PGSQL != "no") {
-            ERROR("swoole conflicts with pdo_pgsql. Please disable pdo_pgsql to proceed.");
-        }
-
         if (PHP_SWOOLE_SQLITE_DIR == "no") {
             PHP_SWOOLE_SQLITE_DIR = PHP_PHP_BUILD ;
         }
