@@ -37,6 +37,12 @@
 using swoole::Coroutine;
 using swoole::coroutine::System;
 
+#ifdef _NATIVE_WCHAR_T_DEFINED
+#pragma message("wchar_t is native")
+#else
+#pragma message("wchar_t is NOT native")
+#endif
+
 namespace swoole {
 
 static LPFN_CONNECTEX fn_connect_ex = nullptr;
