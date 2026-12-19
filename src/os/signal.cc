@@ -51,7 +51,6 @@ static void swoole_signalfd_clear();
 
 #ifdef HAVE_KQUEUE
 static SignalHandler swoole_signal_kqueue_set(int signo, SignalHandler handler);
-static void swoole_signal_kqueue_clear();
 #endif
 
 static void signal_handler_safety(int signo);
@@ -80,6 +79,10 @@ static bool swoole_signalfd_update() {
 static Signal signals[SW_SIGNO_MAX];
 static bool triggered_signals[SW_SIGNO_MAX];
 static struct sigaction origin_actions[SW_SIGNO_MAX];
+
+bool swoole_signal_is_valid(int64_t signo) {
+    return signo > 0 && signo < SW_SIGNO_MAX && signo != SIGKILL && signo != SIGSTOP;
+}
 
 char *swoole_signal_to_str(int sig) {
     static char buf[64];
@@ -295,7 +298,12 @@ void swoole_signal_clear() {
 
 #ifdef HAVE_KQUEUE
     if (SwooleG.enable_kqueue && swoole_event_is_available()) {
-        swoole_signal_kqueue_clear();
+        // Let each backend restore the original action. SIGCHLD uses sigaction even with kqueue enabled.
+        SW_LOOP_N(SW_SIGNO_MAX) {
+            if (signals[i].activated) {
+                swoole_signal_set(i, nullptr);
+            }
+        }
         return;
     }
 #endif
@@ -456,9 +464,12 @@ static void swoole_signalfd_close() {
     if (!swoole_signalfd_is_available()) {
         return;
     }
-    // Unregister while the descriptor is still valid, otherwise the reactor keeps a stale entry for it.
+    // A fork child shares the parent's epoll instance. Removing an inherited registration would also disable
+    // signal delivery in the parent; only close the child's descriptor copy. Another PHP thread may also have
+    // a different current reactor, so only unregister a socket that this reactor actually owns.
     auto reactor = sw_reactor();
-    if (reactor && signal_socket->events && !signal_socket->removed) {
+    if (signalfd_create_pid == getpid() && reactor && reactor->get_socket(signal_fd) == signal_socket &&
+        signal_socket->events && !signal_socket->removed) {
         reactor->del(signal_socket);
     }
     signal_socket->move_fd();
@@ -602,16 +613,5 @@ static SignalHandler swoole_signal_kqueue_set(int signo, SignalHandler handler) 
     }
 
     return origin_handler;
-}
-
-static void swoole_signal_kqueue_clear() {
-    SW_LOOP_N(SW_SIGNO_MAX) {
-        if (signals[i].activated && swoole_event_is_available()) {
-            signals[i].activated = false;
-            signals[i].handler = nullptr;
-            swoole_signal_kqueue_set(signals[i].signo, nullptr);
-        }
-    }
-    sw_memset_zero(signals, sizeof(signals));
 }
 #endif

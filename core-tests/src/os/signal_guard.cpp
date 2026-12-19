@@ -62,6 +62,46 @@ void expect_same_action(const struct sigaction &expected, const struct sigaction
 }
 }  // namespace
 
+#ifdef HAVE_KQUEUE
+TEST(os_signal, kqueue_clear_restores_original_actions) {
+    ASSERT_EQ(run_signal_guard_test([] {
+                  SwooleG.enable_kqueue = true;
+                  ASSERT_EQ(swoole_event_init(0), SW_OK);
+
+                  // SIGUSR1 uses kqueue, while SIGCHLD stays on sigaction.
+                  const int signums[] = {SIGUSR1, SIGCHLD};
+                  struct sigaction action{}, expected[SW_ARRAY_SIZE(signums)]{}, actual{};
+                  action.sa_sigaction = siginfo_handler;
+                  action.sa_flags = SA_SIGINFO | SA_RESTART;
+                  sigemptyset(&action.sa_mask);
+                  sigaddset(&action.sa_mask, SIGUSR2);
+                  SW_LOOP_N(SW_ARRAY_SIZE(signums)) {
+                      int signo = signums[i];
+                      ASSERT_EQ(sigaction(signo, &action, nullptr), 0);
+                      ASSERT_EQ(sigaction(signo, nullptr, &expected[i]), 0);
+                      swoole_signal_set(signo, temporary_handler);
+                      swoole_signal_set(signo, nullptr);
+                      ASSERT_EQ(sigaction(signo, nullptr, &actual), 0);
+                      expect_same_action(expected[i], actual);
+
+                      swoole_signal_set(signo, temporary_handler);
+                      ASSERT_TRUE(swoole_signal_isset(signo));
+                  }
+
+                  swoole_signal_clear();
+                  SW_LOOP_N(SW_ARRAY_SIZE(signums)) {
+                      int signo = signums[i];
+                      EXPECT_FALSE(swoole_signal_isset(signo));
+                      EXPECT_EQ(swoole_signal_get_handler(signo), nullptr);
+                      ASSERT_EQ(sigaction(signo, nullptr, &actual), 0);
+                      expect_same_action(expected[i], actual);
+                  }
+                  swoole_event_free();
+              }),
+              0);
+}
+#endif
+
 TEST(os_signal, guard_restores_sigaction_and_mask) {
     for (bool blocked : {false, true}) {
         ASSERT_EQ(run_signal_guard_test([blocked] {
@@ -256,6 +296,48 @@ TEST(os_signal, guard_restores_signalfd_registration) {
 
 TEST(os_signal, guard_recreates_cleared_signalfd) {
     ASSERT_EQ(run_signal_guard_test([] { check_signalfd_restoration(true); }), 0);
+}
+
+TEST(os_signal, fork_child_clear_preserves_parent_signalfd) {
+    ASSERT_EQ(run_signal_guard_test([] {
+                  SwooleG.enable_signalfd = true;
+                  SwooleG.wait_signal = true;
+                  SwooleG.signal_listener_num = 2;
+                  ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+                  swoole_signal_set(SIGUSR1, signalfd_handler);
+                  swoole_signal_set(SIGUSR2, signalfd_handler);
+
+                  // The exec cleanup path retains the inherited reactor. Its kernel interest list is shared
+                  // with the parent, even though closing the child's descriptor copies is safe.
+                  pid_t child = swoole_fork(SW_FORK_EXEC);
+                  ASSERT_GE(child, 0);
+                  if (child == 0) {
+                      _exit(0);
+                  }
+                  int status;
+                  ASSERT_EQ(swoole_waitpid(child, &status, 0), child);
+                  ASSERT_EQ(status, 0);
+                  received_signals = 0;
+                  ASSERT_EQ(raise(SIGUSR1), 0);
+                  ASSERT_EQ(raise(SIGUSR2), 0);
+                  ASSERT_EQ(swoole_event_wait(), SW_OK);
+                  EXPECT_EQ(received_signals, 3);
+              }),
+              0);
+}
+
+TEST(os_signal, clear_unregisters_current_reactor_signalfd) {
+    ASSERT_EQ(run_signal_guard_test([] {
+                  SwooleG.enable_signalfd = true;
+                  ASSERT_EQ(swoole_event_init(SW_EVENTLOOP_WAIT_EXIT), SW_OK);
+                  swoole_signal_set(SIGUSR1, signalfd_handler);
+                  const int fd = SwooleG.signal_fd;
+                  ASSERT_NE(sw_reactor()->get_socket(fd), nullptr);
+                  swoole_signal_clear();
+                  EXPECT_EQ(sw_reactor()->get_socket(fd), nullptr);
+                  EXPECT_EQ(sw_reactor()->get_event_num(), 0);
+              }),
+              0);
 }
 
 TEST(os_signal, init_reactor_without_global_reactor) {

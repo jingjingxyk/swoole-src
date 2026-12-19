@@ -1,9 +1,22 @@
 # Swoole Changelog
 
+## 6.3.3 (unreleased)
+
+### Bug fixes
+
+- Prevent HTTP compression levels from wrapping to negative values or changing during compression. Levels above each codec's maximum still use its maximum, and gzip and deflate still map level 0 to 1 (#6551).
+- Combine repeated HTTP/1.1 and HTTP/2 `Accept-Encoding` fields so later fields preserve earlier quality values and explicit exclusions (#6461).
+- Connect to bracketed IPv6 literals in the bundled coroutine HTTP client while preserving the port and any explicit Host header (#6584).
+
 ## 6.3.1 (unreleased)
 
 ### Bug fixes
 
+- Report invalid process and signal arguments at PHP API entry points as `SW_ERROR_PHP_FATAL_ERROR`.
+- Validate signal numbers at PHP registration and wait entry points before integer narrowing, rejecting zero, out-of-range values and uncatchable signals.
+- Unregister Timer callbacks when detaching from a Reactor or freeing the Timer, and prevent an old Reactor from freeing a detached or rebound Timer.
+- Preserve the parent's signalfd registration when cleaning up a fork child, avoiding lost child-exit notifications and warnings from another thread's reactor.
+- Store Reactor end-of-loop callbacks and exit conditions in fixed contiguous arrays, retaining priority order and avoiding per-entry tree allocations.
 - Update Server send-queue statistics after short vectored writes, including progress made before backpressure.
 - Preserve PHP's controlled worker shutdown through inherited manager frames in PROCESS mode, including delayed memory-limit errors and their exit status.
 - Mark epoll and kqueue reactor descriptors close-on-exec so an executed program does not retain them.

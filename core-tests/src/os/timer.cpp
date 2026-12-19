@@ -29,11 +29,24 @@
 #include <thread>
 #include <type_traits>
 
+using swoole::Reactor;
 using swoole::Timer;
+using swoole::TimerId;
 using swoole::TimerNode;
 
 static_assert(!std::is_copy_constructible<Timer>::value, "Timer owns its nodes exclusively");
 static_assert(!std::is_copy_assignable<Timer>::value, "Timer owns its nodes exclusively");
+static_assert(std::is_same<decltype(swoole::time<std::chrono::microseconds>(true)), int64_t>::value,
+              "The monotonic clock must not narrow to a 32-bit long");
+
+TEST(timer, absolute_msec_preserves_steady_clock) {
+    using namespace std::chrono;
+    const auto before = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    const auto now = Timer::get_absolute_msec();
+    const auto after = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    EXPECT_GE(now, before);
+    EXPECT_LE(now, after);
+}
 
 TEST(timer, indexed_heap_preserves_cancel_and_expiry) {
     Timer timer(true);
@@ -140,6 +153,26 @@ TEST(timer, callbacks_can_cancel_and_insert_during_selection) {
     timer.select();
     EXPECT_EQ(fired, (std::vector<int>{1, 2}));
     EXPECT_EQ(timer.count(), 0u);
+}
+
+TEST(timer, callback_time_counts_toward_next_wait) {
+    Timer timer(true);
+    int fired = 0;
+    auto *first = timer.add(1, false, nullptr, [&](Timer *, TimerNode *) {
+        // The second deadline is after the selection snapshot but before this callback returns.
+        ASSERT_NE(timer.add(10, false, nullptr, [&](Timer *, TimerNode *) { ++fired; }), nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    });
+    ASSERT_NE(first, nullptr);
+    first->exec_msec = 0;
+    timer.update(first);
+
+    timer.select();
+    EXPECT_EQ(fired, 0);
+    EXPECT_EQ(timer.get_next_msec(), SW_TIMER_MIN_MS);
+    timer.select();
+    EXPECT_EQ(fired, 1);
+    EXPECT_EQ(timer.get_next_msec(), -1);
 }
 
 TEST(timer, periodic_catchup_preserves_phase_and_single_callback) {
@@ -299,9 +332,6 @@ TEST(timer, periodic_callbacks_can_postpone_cancel_or_disable_repetition) {
 }
 
 TEST(timer, deadline_overflow_preserves_existing_timers) {
-    if (sizeof(long) < sizeof(int64_t)) {
-        GTEST_SKIP() << "long cannot exceed the 64-bit deadline range on this platform";
-    }
     Timer timer(true);
     auto *existing = timer.add(60000, false, nullptr, [](Timer *, TimerNode *) {});
     ASSERT_NE(existing, nullptr);
@@ -311,18 +341,88 @@ TEST(timer, deadline_overflow_preserves_existing_timers) {
     }
     for (bool persistent : {false, true}) {
         swoole_clear_last_error();
-        EXPECT_EQ(timer.add(LONG_MAX, persistent, nullptr, [](Timer *, TimerNode *) {}), nullptr);
+        EXPECT_EQ(timer.add(INT64_MAX, persistent, nullptr, [](Timer *, TimerNode *) {}), nullptr);
         ASSERT_ERREQ(SW_ERROR_INVALID_PARAMS);
         EXPECT_EQ(timer.count(), 1);
         EXPECT_EQ(timer.get(id), existing);
         EXPECT_EQ(timer.get_next_msec(), 60000);
     }
-    auto *large = timer.add(LONG_MAX / 2, false, nullptr, [](Timer *, TimerNode *) {});
+    const auto deadline = existing->exec_msec;
+    timer.delay(existing, INT64_MAX);
+    ASSERT_ERREQ(SW_ERROR_INVALID_PARAMS);
+    EXPECT_EQ(existing->exec_msec, deadline);
+    auto *large = timer.add(INT64_MAX / 2, false, nullptr, [](Timer *, TimerNode *) {});
     ASSERT_NE(large, nullptr);
     EXPECT_EQ(large->id, id + 1);
-    EXPECT_GE(large->exec_msec, LONG_MAX / 2);
+    EXPECT_GE(large->exec_msec, INT64_MAX / 2);
     EXPECT_TRUE(timer.remove(large));
     EXPECT_TRUE(timer.remove(existing));
+}
+
+TEST(timer, millisecond_conversions_and_overloads) {
+    constexpr int64_t ms = 4294967297;
+    EXPECT_EQ(swoole::sec2msec(3000000), 3000000000LL);
+    EXPECT_EQ(swoole::sec2msec(3000000L), 3000000000LL);
+    EXPECT_EQ(swoole::sec2msec(3000000.125), 3000000125LL);
+    EXPECT_DOUBLE_EQ(swoole::msec2sec(ms), 4294967.297);
+    EXPECT_EQ(swoole::sec2msec(INT64_MAX), INT64_MAX);
+    EXPECT_EQ(swoole::sec2msec(INT64_MIN), INT64_MIN);
+
+    swoole_timer_create(true);
+    ON_SCOPE_EXIT {
+        swoole_timer_free();
+    };
+    const auto callback = [](TIMER_PARAMS) {};
+    auto *short_timer = swoole_timer_add(5L, true, callback);
+    ASSERT_NE(short_timer, nullptr);
+    EXPECT_EQ(short_timer->interval, 5);
+    swoole_timer_delay(short_timer, ms);
+    EXPECT_GE(short_timer->exec_msec, ms);
+    auto *seconds = swoole_timer_add(3000000.125, true, callback);
+    ASSERT_NE(seconds, nullptr);
+    EXPECT_EQ(seconds->interval, 3000000125LL);
+    // A socket deadline can have a fractional millisecond left after a partial read.
+    auto *fractional = swoole_timer_add(0.49975, true, callback);
+    ASSERT_NE(fractional, nullptr);
+    EXPECT_EQ(fractional->interval, 500);
+    auto *exact = swoole_timer_add(0.500, true, callback);
+    ASSERT_NE(exact, nullptr);
+    EXPECT_EQ(exact->interval, 500);
+    EXPECT_EQ(swoole_timer_add(SW_TIMER_MAX_SEC, false, callback), nullptr);
+    EXPECT_EQ(swoole_timer_add(NAN, false, callback), nullptr);
+    auto *once = swoole_timer_get(swoole_timer_after(ms, callback));
+    auto *repeat = swoole_timer_get(swoole_timer_tick(ms, callback));
+    ASSERT_NE(once, nullptr);
+    ASSERT_NE(repeat, nullptr);
+    EXPECT_GE(once->exec_msec, ms);
+    EXPECT_EQ(repeat->interval, ms);
+}
+
+TEST(timer, reactor_caps_wait_without_shortening_deadline) {
+    ASSERT_EQ(swoole_event_init(0), SW_OK);
+    ON_SCOPE_EXIT {
+        swoole_event_free();
+    };
+    constexpr int64_t max_wait = INT_MAX;
+    for (int64_t delay : {max_wait - 1, max_wait, max_wait + 1, INT64_MAX / 2}) {
+        Timer timer(false);
+        auto *node = timer.add(delay, true, nullptr, [](TIMER_PARAMS) { ADD_FAILURE() << "timer fired early"; });
+        ASSERT_NE(node, nullptr);
+        EXPECT_EQ(sw_reactor()->get_timeout_msec(), delay > INT_MAX ? INT_MAX : delay);
+        EXPECT_EQ(timer.get_next_msec(), delay);
+        EXPECT_EQ(node->interval, delay);
+        const auto deadline = node->exec_msec;
+        EXPECT_GE(deadline, delay);
+
+        timer.select();
+        EXPECT_EQ(node->exec_msec, deadline);
+        if (delay == INT64_MAX / 2) {
+            EXPECT_EQ(sw_reactor()->get_timeout_msec(), INT_MAX);
+        }
+        ASSERT_TRUE(timer.remove(node));
+        timer.select();
+        EXPECT_EQ(sw_reactor()->get_timeout_msec(), -1);
+    }
 }
 
 TEST(timer, callback_exception_restores_removal_state) {
@@ -531,22 +631,31 @@ TEST(timer, async) {
 }
 
 TEST(timer, exists) {
-    long timer_id = swoole_timer_tick(100, [&](Timer *, TimerNode *tnode) {}, nullptr);
+    TimerId timer_id = swoole_timer_tick(
+        100, [&](Timer *, TimerNode *tnode) {}, nullptr);
 
     ASSERT_TRUE(swoole_timer_exists(timer_id));
 }
 
 TEST(timer, clear) {
-    long timer_id = swoole_timer_tick(100, [&](Timer *, TimerNode *tnode) {}, nullptr);
+    TimerId timer_id = swoole_timer_tick(
+        100, [&](Timer *, TimerNode *tnode) {}, nullptr);
 
     swoole_timer_clear(timer_id);
     ASSERT_FALSE(swoole_timer_exists(timer_id));
 }
 
 TEST(timer, get) {
-    long timer_id = swoole_timer_tick(100, [&](Timer *, TimerNode *tnode) {}, nullptr);
+    TimerId timer_id = swoole_timer_tick(
+        100, [&](Timer *, TimerNode *tnode) {}, nullptr);
+
+    const TimerId other_id = timer_id + (TimerId{1} << 32);
+    EXPECT_EQ(swoole_timer_get(other_id), nullptr);
+    EXPECT_FALSE(swoole_timer_exists(other_id));
+    EXPECT_FALSE(swoole_timer_clear(other_id));
 
     TimerNode *timerNode = swoole_timer_get(timer_id);
+    ASSERT_NE(timerNode, nullptr);
     ASSERT_EQ(timerNode->id, timer_id);
     swoole_timer_free();
 }
@@ -555,7 +664,7 @@ TEST(timer, delay) {
     swoole_event_init(SW_EVENTLOOP_WAIT_EXIT);
     uint64_t ms1 = swoole::time<std::chrono::milliseconds>();
     uint64_t ms2 = 0;
-    long timer_id = swoole_timer_after(
+    TimerId timer_id = swoole_timer_after(
         100, [&](Timer *, TimerNode *tnode) { ms2 = swoole::time<std::chrono::milliseconds>(); }, nullptr);
 
     TimerNode *timerNode = swoole_timer_get(timer_id);
@@ -576,7 +685,8 @@ TEST(timer, error) {
     ASSERT_FALSE(swoole_timer_clear(1));
     ASSERT_FALSE(swoole_timer_exists(1));
 
-    long timer_id = swoole_timer_tick(0, [&](Timer *, TimerNode *tnode) {}, nullptr);
+    TimerId timer_id = swoole_timer_tick(
+        0, [&](Timer *, TimerNode *tnode) {}, nullptr);
     ASSERT_EQ(timer_id, SW_ERR);
 
     timer_id = swoole_timer_after(0, [&](Timer *, TimerNode *tnode) {}, nullptr);
@@ -669,9 +779,91 @@ TEST(timer, reactor_reinit_manual_round) {
     sw_timer()->reinit(true);
     EXPECT_EQ(sw_timer()->get_round(), 0);
     EXPECT_EQ(sw_timer()->get_reactor(), nullptr);
+    EXPECT_FALSE(sw_reactor()->isset_exit_condition(Reactor::EXIT_CONDITION_TIMER));
+    // A manual timer must not be selected by its former reactor, even when already due.
+    sw_reactor()->execute_end_callbacks();
+    EXPECT_EQ(count, 0);
+    EXPECT_TRUE(sw_reactor()->if_exit());
     sw_timer()->select();
     EXPECT_EQ(count, 1);
     EXPECT_EQ(sw_timer()->get_round(), 0);
-    EXPECT_EQ(sw_reactor()->get_round(), 1);
+    EXPECT_EQ(sw_reactor()->get_round(), 2);
+    auto *timer = sw_timer();
     swoole_event_free();
+    ASSERT_EQ(sw_timer(), timer);
+    swoole_timer_free();
+}
+
+TEST(timer, free_unregisters_live_reactor_callbacks) {
+    ASSERT_EQ(swoole_event_init(0), SW_OK);
+    ASSERT_NE(swoole_timer_add(60000L, false, [](TIMER_PARAMS) {}), nullptr);
+    EXPECT_FALSE(sw_reactor()->if_exit());
+
+    swoole_timer_free();
+    EXPECT_FALSE(sw_reactor()->isset_exit_condition(Reactor::EXIT_CONDITION_TIMER));
+    // Dispatch after independent release used to enter callbacks with a freed Timer pointer.
+    sw_reactor()->execute_end_callbacks();
+    EXPECT_TRUE(sw_reactor()->if_exit());
+
+    int count = 0;
+    auto *node = swoole_timer_add(1L, false, [&](TIMER_PARAMS) { ++count; });
+    ASSERT_NE(node, nullptr);
+    node->exec_msec = 0;
+    sw_timer()->update(node);
+    sw_reactor()->execute_end_callbacks();
+    sw_reactor()->execute_end_callbacks();
+    EXPECT_EQ(count, 1);
+    EXPECT_TRUE(sw_reactor()->if_exit());
+    swoole_event_free();
+    EXPECT_EQ(sw_timer(), nullptr);
+}
+
+TEST(timer, native_timer_destruction_unregisters_live_reactor_callbacks) {
+    ASSERT_EQ(swoole_event_init(0), SW_OK);
+    do {
+        Timer timer(false);
+        ASSERT_EQ(timer.get_reactor(), sw_reactor());
+        ASSERT_NE(timer.add(60000L, false, nullptr, [](TIMER_PARAMS) {}), nullptr);
+        EXPECT_FALSE(sw_reactor()->if_exit());
+    } while (0);
+
+    EXPECT_FALSE(sw_reactor()->isset_exit_condition(Reactor::EXIT_CONDITION_TIMER));
+    sw_reactor()->execute_end_callbacks();
+    EXPECT_TRUE(sw_reactor()->if_exit());
+    swoole_event_free();
+}
+
+TEST(timer, old_reactor_destruction_preserves_rebound_timer) {
+    ASSERT_EQ(swoole_event_init(0), SW_OK);
+    ASSERT_NE(swoole_timer_add(60000L, false, [](TIMER_PARAMS) {}), nullptr);
+    auto *timer = sw_timer();
+    timer->reinit(true);
+
+    // Keep the old reactor alive while the same Timer moves to a new event loop on this thread.
+    std::unique_ptr<Reactor> old_reactor(sw_reactor());
+    SwooleTG.reactor = nullptr;
+    ASSERT_EQ(swoole_event_init(0), SW_OK);
+    timer->reinit();
+    EXPECT_EQ(timer->get_reactor(), sw_reactor());
+    old_reactor.reset();
+
+    ASSERT_EQ(sw_timer(), timer);
+    EXPECT_EQ(timer->get_reactor(), sw_reactor());
+    EXPECT_FALSE(sw_reactor()->if_exit());
+    swoole_event_free();
+    EXPECT_EQ(sw_timer(), nullptr);
+}
+
+TEST(timer, old_reactor_destruction_preserves_manual_replacement) {
+    ASSERT_EQ(swoole_event_init(0), SW_OK);
+    ASSERT_NE(swoole_timer_add(60000L, false, [](TIMER_PARAMS) {}), nullptr);
+    swoole_timer_free();
+    auto *replacement = swoole_timer_create(true);
+    ASSERT_NE(replacement->add(60000L, false, nullptr, [](TIMER_PARAMS) {}), nullptr);
+
+    swoole_event_free();
+    ASSERT_EQ(sw_timer(), replacement);
+    EXPECT_EQ(replacement->get_reactor(), nullptr);
+    EXPECT_EQ(replacement->count(), 1u);
+    swoole_timer_free();
 }
