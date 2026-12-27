@@ -172,7 +172,6 @@ if (PHP_SWOOLE != "no") {
 
 	// Add ODBC support
 	if (PHP_SWOOLE_ODBC != "no") {
-	    swoole_source_files += "ext-src\\swoole_odbc.cc ";
 		swoole_source_files += PHP_THIRDPARTY_DIR + "\\pdo_odbc\\odbc_driver.c ";
 		swoole_source_files += PHP_THIRDPARTY_DIR + "\\pdo_odbc\\odbc_stmt.c ";
 	}
