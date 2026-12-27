@@ -243,6 +243,7 @@ if (PHP_SWOOLE != "no") {
 			CHECK_HEADER_ADD_INCLUDE("ares.h", "CFLAGS_SWOOLE", PHP_CARES_DIR)) {
 			AC_DEFINE("SW_USE_CARES", 1, "Enable c-ares support");
 			AC_DEFINE("HAVE_CARES", 1, "Have c-ares");
+			WARNING("SW_USE_CARES HAVE_CARES");
 		}
 	}
 
@@ -308,11 +309,11 @@ if (PHP_SWOOLE != "no") {
 	// Check for SQLite
 	WARNING("DEBUG: PHP_SWOOLE_SQLITE = " + PHP_SWOOLE_SQLITE);
 	if (PHP_SWOOLE_SQLITE == "yes") {
-
 		if (CHECK_LIB("sqlite3.lib", "swoole", null) &&
 			CHECK_HEADER_ADD_INCLUDE("sqlite3.h", "CFLAGS_SWOOLE", null)) {
 			AC_DEFINE("HAVE_SW_PDO_SQLITELIB", 1, "Define to 1 if you have the pdo_sqlite extension enabled");
 			AC_DEFINE("SW_USE_SQLITE", 1, "Enable SQLite support");
+			WARNING("HAVE_SW_PDO_SQLITELIB SW_USE_SQLITE ");
 		}
 	}
 
